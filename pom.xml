@@ -8,7 +8,7 @@
     <version>1.25.9-SNAPSHOT</version>
 
     <properties>
-        <fhirCoreVersion>7.0.11-SNAPSHOT</fhirCoreVersion>
+        <fhirCoreVersion>7.0.10</fhirCoreVersion>
         <apachePoiVersion>5.4.1</apachePoiVersion>
         <jacksonAnnotationsVersion>2.21</jacksonAnnotationsVersion>
         <jacksonVersion>2.21.3</jacksonVersion>
