@@ -91,7 +91,6 @@ import org.hl7.fhir.convertors.factory.VersionConvertorFactory_40_50;
 import org.hl7.fhir.convertors.factory.VersionConvertorFactory_40_N;
 import org.hl7.fhir.convertors.SpecDifferenceEvaluator;
 import org.hl7.fhir.convertors.factory.VersionConvertorFactory_43_N;
-import org.hl7.fhir.convertors.misc.LoincToDEConvertor;
 import org.hl7.fhir.definitions.Config;
 import org.hl7.fhir.definitions.generators.specification.DataTypeTableGenerator;
 import org.hl7.fhir.definitions.generators.specification.DictHTMLGenerator;
@@ -5619,15 +5618,6 @@ public class Publisher implements URIResolver, SectionNumberer {
       b.append("</ul>\r\n");
       return b.toString();
     }
-  }
-
-
-  private String buildLoincExample(String filename) throws FileNotFoundException, Exception {
-    LoincToDEConvertor conv = new LoincToDEConvertor();
-    conv.setDefinitions(Utilities.path(page.getFolders().srcDir, "loinc", "loincS.xml"));
-    conv.process();
-    serializeResource(conv.getBundle(), filename, false);
-    return "Loinc Narrative";
   }
 
   private StructureDefinition generateProfile(ResourceDefn root, String n, String xmlSpec, String jsonSpec, String ttlSpec, boolean gen) throws Exception, FileNotFoundException {

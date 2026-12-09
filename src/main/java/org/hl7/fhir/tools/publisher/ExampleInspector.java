@@ -462,7 +462,7 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
     this.byProfile = byProfile;
   }
 
-  
+
 
   @Override
   public Element fetch(IResourceValidator validator,Object appContext, String url) throws IOException, FHIRException {
