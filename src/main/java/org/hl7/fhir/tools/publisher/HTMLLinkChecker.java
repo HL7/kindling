@@ -336,6 +336,9 @@ public class HTMLLinkChecker implements FileNotifier {
           if (isValidExtensionLink(target)) {
             return;
           }
+          if (Utilities.existsInList(target, "searchform.html")) { // this is valid, but not in the build
+            return;
+          }
           reportError(base, "Broken Link (2) in "+base+": '"+href+"' not found at \""+target+"\"("+node.allText()+")");
           return;
         } else if (!e.include) {
