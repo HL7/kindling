@@ -669,6 +669,9 @@ public class Publisher implements URIResolver, SectionNumberer {
 
     page.log("Publish FHIR in folder " + folder + " @ " + Config.DATE_FORMAT().format(page.getGenDate().getTime()), LogMessageType.Process);
 
+    String kindlingVersion = Publisher.class.getPackage().getImplementationVersion();
+    page.log("Kindling version: " + (kindlingVersion == null ? "dev" : kindlingVersion) + ", FHIR core version: " + VersionUtil.getVersion(), LogMessageType.Process);
+
     page.log("Detected Java version: " + System.getProperty("java.version")+" from "+System.getProperty("java.home")+" on "+System.getProperty("os.name")+"/"+System.getProperty("os.arch")+" ("+System.getProperty("sun.arch.data.model")+"bit). "+toMB(Runtime.getRuntime().maxMemory())+"MB available", LogMessageType.Process);
     if (!"64".equals(System.getProperty("sun.arch.data.model"))) {
       page.log("Attention: you should upgrade your Java to a 64bit version in order to be able to run this program without running out of memory", LogMessageType.Process);        
