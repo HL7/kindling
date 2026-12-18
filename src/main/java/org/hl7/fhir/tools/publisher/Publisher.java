@@ -91,7 +91,6 @@ import org.hl7.fhir.convertors.factory.VersionConvertorFactory_40_50;
 import org.hl7.fhir.convertors.factory.VersionConvertorFactory_40_N;
 import org.hl7.fhir.convertors.SpecDifferenceEvaluator;
 import org.hl7.fhir.convertors.factory.VersionConvertorFactory_43_N;
-import org.hl7.fhir.convertors.misc.LoincToDEConvertor;
 import org.hl7.fhir.definitions.Config;
 import org.hl7.fhir.definitions.generators.specification.DataTypeTableGenerator;
 import org.hl7.fhir.definitions.generators.specification.DictHTMLGenerator;
@@ -669,6 +668,9 @@ public class Publisher implements URIResolver, SectionNumberer {
     sdm = new SDUsageMapper();
 
     page.log("Publish FHIR in folder " + folder + " @ " + Config.DATE_FORMAT().format(page.getGenDate().getTime()), LogMessageType.Process);
+
+    String kindlingVersion = Publisher.class.getPackage().getImplementationVersion();
+    page.log("Kindling version: " + (kindlingVersion == null ? "dev" : kindlingVersion) + ", FHIR core version: " + VersionUtil.getVersion(), LogMessageType.Process);
 
     page.log("Detected Java version: " + System.getProperty("java.version")+" from "+System.getProperty("java.home")+" on "+System.getProperty("os.name")+"/"+System.getProperty("os.arch")+" ("+System.getProperty("sun.arch.data.model")+"bit). "+toMB(Runtime.getRuntime().maxMemory())+"MB available", LogMessageType.Process);
     if (!"64".equals(System.getProperty("sun.arch.data.model"))) {
@@ -5619,15 +5621,6 @@ public class Publisher implements URIResolver, SectionNumberer {
       b.append("</ul>\r\n");
       return b.toString();
     }
-  }
-
-
-  private String buildLoincExample(String filename) throws FileNotFoundException, Exception {
-    LoincToDEConvertor conv = new LoincToDEConvertor();
-    conv.setDefinitions(Utilities.path(page.getFolders().srcDir, "loinc", "loincS.xml"));
-    conv.process();
-    serializeResource(conv.getBundle(), filename, false);
-    return "Loinc Narrative";
   }
 
   private StructureDefinition generateProfile(ResourceDefn root, String n, String xmlSpec, String jsonSpec, String ttlSpec, boolean gen) throws Exception, FileNotFoundException {
