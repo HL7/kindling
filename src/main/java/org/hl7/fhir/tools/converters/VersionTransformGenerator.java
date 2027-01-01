@@ -10,7 +10,7 @@ import java.util.Map;
 
 import org.hl7.fhir.exceptions.FHIRException;
 import org.hl7.fhir.model.ModelContext;
-import org.hl7.fhir.services.context.ContextUtilities;
+import org.hl7.fhir.services.utilities.StructureDefinitionUtilities;
 import org.hl7.fhir.services.context.IWorkerContext;
 import org.hl7.fhir.standalone.context.SimpleWorkerContext.SimpleWorkerContextBuilder;
 import org.hl7.fhir.services.fhirpath.FHIRPathEngine;
@@ -47,7 +47,6 @@ public class VersionTransformGenerator {
     FilesystemPackageCacheManager pcm = new FilesystemPackageCacheManager.Builder().build();
     NpmPackage npm = pcm.loadPackage("hl7.fhir.r5.core#current");
     context = new SimpleWorkerContextBuilder(ModelContext.fullCoreContext()).fromPackage(npm);
-    cu = new ContextUtilities(context);
     fpe = new FHIRPathEngine(context);
     System.out.println("Loaded");
     process(file);
@@ -57,12 +56,11 @@ public class VersionTransformGenerator {
 
   private IWorkerContext context;
   private FHIRPathEngine fpe;
-  private ContextUtilities cu;
 
   private void process(File dir) throws IOException {
     List<String> primitives = new ArrayList<>();
     
-    for (StructureDefinition sd : cu.allStructures()) {
+    for (StructureDefinition sd : StructureDefinitionUtilities.allStructures(context)) {
       if (sd.getDerivation() == TypeDerivationRule.SPECIALIZATION) {
         System.out.println(sd.getType());
         if (sd.getKind() == StructureDefinitionKind.PRIMITIVETYPE) {

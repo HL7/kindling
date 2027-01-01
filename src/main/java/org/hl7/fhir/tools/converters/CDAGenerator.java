@@ -22,6 +22,7 @@ import org.hl7.fhir.model.Base;
 import org.hl7.fhir.model.utilities.formats.OutputStyle;
 import org.hl7.fhir.services.conformance.XmlSchemaGenerator;
 import org.hl7.fhir.services.conformance.profile.ProfileUtilities;
+import org.hl7.fhir.tools.publisher.KindlingUtilities;
 import org.hl7.fhir.model.core.formats.XmlParser;
 import org.hl7.fhir.model.core.BooleanType;
 import org.hl7.fhir.model.core.CodeType;
@@ -313,7 +314,7 @@ public class CDAGenerator {
     ed.addType().setCode("http://hl7.org/fhir/cda/StructureDefinition/SXPR_TS");
     sd.getDifferential().getElementList().add(ed);
     
-    new ProfileUtilities(null, null, null).setIds(sd, true);
+    KindlingUtilities.profileUtilities(null, null, null).setIds(sd, true);
     structures.add(sd);
   }
 
@@ -373,7 +374,7 @@ public class CDAGenerator {
     ed.setDefinition("When valued in an instance, this attribute signals the imposition of a set of template-defined constraints. The value of this attribute provides a unique identifier for the templates in question");
     ed.addType().setCode("http://hl7.org/fhir/cda/StructureDefinition/II");
     sd.getDifferential().getElementList().add(ed);
-    new ProfileUtilities(null, null, null).setIds(sd, true);
+    KindlingUtilities.profileUtilities(null, null, null).setIds(sd, true);
 
     structures.add(sd);
   }
@@ -457,7 +458,7 @@ public class CDAGenerator {
         addInclusiveAttribute(sd.getDifferential().getElementList(), n);
       if (n.equals("CE") || n.equals("CV") || n.equals("CD") )
         addCDExtensions(sd.getDifferential().getElementList(), n);
-      new ProfileUtilities(null, null, null).setIds(sd, true);
+      KindlingUtilities.profileUtilities(null, null, null).setIds(sd, true);
       structures.add(sd);
     }
   }
@@ -925,7 +926,7 @@ public class CDAGenerator {
     sd.getDifferential().getElementList().add(ed);
     sd.getSnapshot().getElementList().add(popBase(ed));
     processClassAttributes(classes, associations, sd.getDifferential().getElementList(), sd.getSnapshot().getElementList(), cclass, className, parentTarget);
-    new ProfileUtilities(null, null, null).setIds(sd, true);
+    KindlingUtilities.profileUtilities(null, null, null).setIds(sd, true);
     structures.add(sd);
   }
 

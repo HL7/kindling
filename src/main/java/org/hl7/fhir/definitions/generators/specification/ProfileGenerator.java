@@ -990,7 +990,7 @@ public class ProfileGenerator {
 
       }
       List<String> errors = new ArrayList<String>();
-      new ProfileUtilities(context, null, pkp).sortDifferential(base, p, p.getName(), errors, true);
+      KindlingUtilities.profileUtilities(context, null, pkp).sortDifferential(base, p, p.getName(), errors, true);
       for (String se : errors)
         issues.add(new ValidationMessage(Source.ProfileValidator, IssueType.STRUCTURE, -1, -1, p.getUrl(), se, IssueSeverity.WARNING));
     }
@@ -998,7 +998,7 @@ public class ProfileGenerator {
     reset();
 
     // now, the snapshot
-    new ProfileUtilities(context, issues, pkp).generateSnapshot(base, p, "http://hl7.org/fhir/StructureDefinition/"+pt.getBaseType(), "http://hl7.org/fhir", p.getName());
+    KindlingUtilities.profileUtilities(context, issues, pkp).generateSnapshot(base, p, "http://hl7.org/fhir/StructureDefinition/"+pt.getBaseType(), "http://hl7.org/fhir", p.getName());
 //    for (ElementDefinition ed : p.getSnapshot().getElementList())
 //      generateElementDefinition(ed, getParent(ed, p.getSnapshot().getElementList()));
 
@@ -1016,7 +1016,7 @@ public class ProfileGenerator {
     p.getText().setDiv(div);    
     addElementConstraintToSnapshot(p, false);
 
-    new ProfileUtilities(context, issues, pkp).setIds(p, false);
+    KindlingUtilities.profileUtilities(context, issues, pkp).setIds(p, false);
     checkHasTypes(p);
     context.cacheResource(p);
 
@@ -1279,12 +1279,12 @@ public class ProfileGenerator {
     StructureDefinition base = definitions.getSnapShotForBase(p.getBaseDefinition());
 
     List<String> errors = new ArrayList<String>();
-    new ProfileUtilities(context, null, pkp).sortDifferential(base, p, p.getName(), errors, false);
+    KindlingUtilities.profileUtilities(context, null, pkp).sortDifferential(base, p, p.getName(), errors, false);
     for (String s : errors)
       issues.add(new ValidationMessage(Source.ProfileValidator, IssueType.STRUCTURE, -1, -1, p.getUrl(), s, IssueSeverity.WARNING));
     reset();
     // ok, c is the differential. now we make the snapshot
-    new ProfileUtilities(context, issues, pkp).generateSnapshot(base, p, "http://hl7.org/fhir/StructureDefinition/"+p.getType(), "http://hl7.org/fhir", p.getName());
+    KindlingUtilities.profileUtilities(context, issues, pkp).generateSnapshot(base, p, "http://hl7.org/fhir/StructureDefinition/"+p.getType(), "http://hl7.org/fhir", p.getName());
     reset();
 
     p.getDifferential().getElementList().get(0).getTypeList().clear();
@@ -1296,7 +1296,7 @@ public class ProfileGenerator {
     p.setText(new Narrative());
     p.getText().setStatus(NarrativeStatus.GENERATED);
     p.getText().setDiv(div);
-    new ProfileUtilities(context, issues, pkp).setIds(p, false);
+    KindlingUtilities.profileUtilities(context, issues, pkp).setIds(p, false);
     checkHasTypes(p);
     context.cacheResource(p);
 
@@ -2664,7 +2664,7 @@ public class ProfileGenerator {
       produceOpParam(op.getName(), opd.getParameterList(), p, null);
     }
     OperationDefinitionRenderer opr = new OperationDefinitionRenderer(rc);
-    opr.renderResource(ResourceWrapper.forResource(new ContextUtilities(context), opd));
+    opr.renderResource(ResourceWrapper.forResource(context, opd));
     return opd;
   }
 
@@ -2780,6 +2780,7 @@ public class ProfileGenerator {
     KindlingUtilities.makeUniversal(p);
 
     p.setBaseDefinition("http://hl7.org/fhir/StructureDefinition/Base");
+    p.setDerivation(TypeDerivationRule.SPECIALIZATION); // sdf-27: a base definition means there is a derivation
     
     ToolResourceUtilities.updateUsage(p, igd.getCode());
     p.setName(r.getRoot().getName());

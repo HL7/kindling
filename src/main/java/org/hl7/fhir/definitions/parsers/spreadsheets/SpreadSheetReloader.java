@@ -118,7 +118,7 @@ public class SpreadSheetReloader extends SpreadSheetBase {
         readElementDefinition(row, cols, ed, bindings, invariants);
       }
     }   
-    new ProfileUtilities(context, null, null).setIds(sd, false);
+    KindlingUtilities.profileUtilities(context, null, null).setIds(sd, false);
     saveXml(fnSD(), sd);
   }
 

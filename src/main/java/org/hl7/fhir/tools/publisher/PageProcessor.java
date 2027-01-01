@@ -29,6 +29,9 @@ POSSIBILITY OF SUCH DAMAGE.
 
  */
 
+import org.hl7.fhir.validation.ValidatorSession;
+import org.hl7.fhir.validation.instance.InstanceValidator;
+import org.hl7.fhir.validation.ValidationFrame;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -205,11 +208,9 @@ import org.hl7.fhir.services.renderers.utils.Resolver.ResourceWithReference;
 import org.hl7.fhir.services.renderers.utils.ResourceWrapper;
 import org.hl7.fhir.model.utilities.CodeSystemUtilities;
 import org.hl7.fhir.services.terminology.ExpansionOptions;
-import org.hl7.fhir.services.terminology.TerminologyCacheManager;
 import org.hl7.fhir.services.terminology.ValueSetExpansionOutcome;
 import org.hl7.fhir.model.extensions.ExtensionDefinitions;
 import org.hl7.fhir.services.utilities.TypesUtilities;
-import org.hl7.fhir.services.validation.IResourceValidator;
 import org.hl7.fhir.standalone.context.CanonicalResourceManager;
 import org.hl7.fhir.tools.converters.MarkDownPreProcessor;
 import org.hl7.fhir.tools.publisher.ReferenceTracker.RefType;
@@ -352,13 +353,13 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
 
     @Override
     public boolean conformsToProfile(FHIRPathEngine engine, Object appContext, Base item, String url) throws FHIRException {
-      IResourceValidator val = workerContext.newValidator();
+      InstanceValidator val = new InstanceValidator(workerContext, null, null);
       List<ValidationMessage> valerrors = new ArrayList<ValidationMessage>();
       if (item instanceof Resource) {
-        val.validate(appContext, valerrors, (Resource) item, url);
+        val.validate(new ValidationFrame(new ValidatorSession(), appContext, valerrors), (Resource) item, url);
         boolean ok = true;
         for (ValidationMessage v : valerrors)
-          ok = ok && v.getLevel().isError();
+          ok = ok && !v.getLevel().isError();
         return ok;
       }
       throw new NotImplementedException("Not done yet (PageEvaluationContext.conformsToProfile), when item is element");
@@ -407,6 +408,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
   }
 
   private final List<String> suppressedMessages = new ArrayList<String>();
+  private final List<String> suppressedErrors = new ArrayList<String>();
   private Definitions definitions;
   private FolderManager folders;
   private FHIRVersion version;
@@ -419,9 +421,9 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
   private final Map<String, SectionTracker> sectionTrackerCache = new HashMap<String, SectionTracker>();
   private final Map<String, TocEntry> toc = new HashMap<String, TocEntry>();
   private final QaTracker qa = new QaTracker();
-  private CanonicalResourceManager<ConceptMap> conceptMaps = new CanonicalResourceManager<ConceptMap>(false, false);
-  private CanonicalResourceManager<StructureDefinition> profiles = new CanonicalResourceManager<StructureDefinition>(false, false);
-  private CanonicalResourceManager<ImplementationGuide> guides = new CanonicalResourceManager<ImplementationGuide>(false, false);
+  private CanonicalResourceManager<ConceptMap> conceptMaps = new CanonicalResourceManager<ConceptMap>(false);
+  private CanonicalResourceManager<StructureDefinition> profiles = new CanonicalResourceManager<StructureDefinition>(false);
+  private CanonicalResourceManager<ImplementationGuide> guides = new CanonicalResourceManager<ImplementationGuide>(false);
   private Map<String, ResourceDefn> logicalModels = new HashMap<String, ResourceDefn>();
   private Map<String, Resource> igResources = new HashMap<String, Resource>();
   private Map<String, String> svgs = new HashMap<String, String>();
@@ -2564,7 +2566,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
   private String genCompModel(StructureDefinition sd, String name, String base, String prefix) throws Exception {
     if (sd == null)
       return "<p style=\"color: maroon\">No "+name+" could be generated</p>\r\n";
-    return new XhtmlComposer(XhtmlComposer.HTML).compose(new StructureDefinitionRenderer(rc).generateTable(new RenderingStatus(), "??", sd, false, folders.dstDir, false, base, true, prefix, prefix, false, false, null, false, rc.copy(false).withLocale(null), "", ResourceWrapper.forResource(rc.getContextUtilities(), sd), "sdc"));
+    return new XhtmlComposer(XhtmlComposer.HTML).compose(new StructureDefinitionRenderer(rc).generateTable(new RenderingStatus(), "??", sd, false, folders.dstDir, false, base, true, prefix, prefix, false, false, null, false, rc.copy(false).withLocale(null), "", ResourceWrapper.forResource(rc.getWorker(), sd), "sdc"));
   }
 
   private String genPCLink(String leftName, String leftLink) {
@@ -3217,14 +3219,12 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       b.append("<table class=\"grid\">\r\n");
       for (ConceptMap cm : cmaps) {
         b.append(" <tr><td>");
-        if (cm.getSourceScopeCanonicalType().getValue().equals(id)) {
-          b.append("to <a href=\"").append(getValueSetRef(prefix, cm.getTargetScopeCanonicalType().getValue())).append("\">")
-          .append(describeValueSetByRef(cm.getTargetScope()));
+        if (id.equals(scopeUrl(cm.getSourceScope()))) {
+          b.append("to ").append(scopeLink(prefix, cm.getTargetScope()));
         } else {
-          b.append("from <a href=\"").append(getValueSetRef(prefix, cm.getSourceScopeCanonicalType().getValue())).append("\">")
-          .append(describeValueSetByRef(cm.getSourceScope()));
+          b.append("from ").append(scopeLink(prefix, cm.getSourceScope()));
         }
-        b.append("</a></td><td><a href=\"").append(prefix).append(cm.getWebPath()).append("\">").append(cm.getName())
+        b.append("</td><td><a href=\"").append(prefix).append(cm.getWebPath()).append("\">").append(cm.getName())
         .append("</a></td><td><a href=\"").append(prefix).append(FileUtilities.changeFileExt((String) cm.getWebPath(), ".xml.html"))
         .append("\">XML</a></td><td><a href=\"").append(prefix).append(FileUtilities.changeFileExt((String) cm.getWebPath(), ".json.html")).append("\">JSON</a></td></tr>");
       }
@@ -3251,8 +3251,23 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       return prefix+vs.getWebPath();
   }
 
+  /**
+   * The url in a ConceptMap source/target scope, or null if there isn't one. Reads the
+   * scope without creating it (the typed getters create an empty value when there is none)
+   */
+  private String scopeUrl(DataType scope) {
+    return scope == null ? null : scope.primitiveValue();
+  }
+
+  private String scopeLink(String prefix, DataType scope) {
+    if (scopeUrl(scope) == null) {
+      return "(not stated)";
+    }
+    return "<a href=\""+getValueSetRef(prefix, scopeUrl(scope))+"\">"+describeValueSetByRef(scope)+"</a>";
+  }
+
   private String describeValueSetByRef(DataType reft) {
-    String ref = reft.primitiveValue();
+    String ref = scopeUrl(reft);
     if (ref == null) {
       return "??";
     }
@@ -3419,14 +3434,14 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
     b.append("<div id=\"tabs-all\">\r\n");
     cs.setText(null);
     RenderingContext lrc = rc.copy(false).withLocale(null).setCopyButton(true);
-    new RendererFactory().factory(cs, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), cs));
+    new RendererFactory().factory(cs, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), cs));
     b.append(new XhtmlComposer(XhtmlComposer.HTML).compose(cs.getText().getDiv()));
     b.append("</div>\r\n");
 
     b.append("<div id=\"tabs-en\">\r\n");
     cs.setText(null);
     lrc = rc.copy(false).withLocaleCode("en");
-    new RendererFactory().factory(cs, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), cs));
+    new RendererFactory().factory(cs, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), cs));
     b.append(new XhtmlComposer(XhtmlComposer.HTML).compose(cs.getText().getDiv()));
     b.append("</div>\r\n");
 
@@ -3437,7 +3452,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
         b.append(processMarkdown("RenderingCodeSystem", "Definition: "+desc, prefix));
       cs.setText(null);
       lrc = rc.copy(false).withLocaleCode(l);
-      new RendererFactory().factory(cs, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), cs));
+      new RendererFactory().factory(cs, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), cs));
       b.append(new XhtmlComposer(XhtmlComposer.HTML).compose(cs.getText().getDiv()));
       b.append("</div>\r\n");
     }
@@ -3829,17 +3844,15 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
 
     for (ConceptMap cm : getConceptMaps().getList()) {
       String p = cm.getWebPath();
-      if (cm.hasSourceScopeUriType() && cm.getSourceScopeUriType().equals(vs.getUrl())) {
-        addItem(items, "<li>ConceptMap: Translation source in <a href=\""+(Utilities.isAbsoluteUrl(p) ? "" : prefix)+p+"\">"+cm.present()+"</a> "+"</li>\r\n");
-      } else if (cm.hasSourceScopeCanonicalType() && (cm.getSourceScopeCanonicalType().getValue().equals(vs.getUrl()) || vs.getUrl().endsWith("/"+cm.getSourceScopeCanonicalType().getValue()))) {
+      String scope = scopeUrl(cm.getSourceScope());
+      if (scope != null && vs.hasUrl() && (scope.equals(vs.getUrl()) || vs.getUrl().endsWith("/"+scope))) {
         addItem(items, "<li>ConceptMap: Translation source in <a href=\""+(Utilities.isAbsoluteUrl(p) ? "" : prefix)+p+"\">"+cm.getName()+"</a> "+"</li>\r\n");
       }
     }
     for (ConceptMap cm : getConceptMaps().getList()) {
       String p = cm.getWebPath();
-      if (cm.hasTargetScopeUriType() && cm.getTargetScopeUriType().equals(vs.getUrl())) {
-        addItem(items, "<li>ConceptMap: Translation target in <a href=\""+(Utilities.isAbsoluteUrl(p) ? "" : prefix)+p+"\">"+cm.present()+"</a> "+"</li>\r\n");
-      } else if (cm.hasTargetScopeCanonicalType() && (cm.getTargetScopeCanonicalType().getValue().equals(vs.getUrl()) || vs.getUrl().endsWith("/"+cm.getTargetScopeCanonicalType().getValue()))) {
+      String scope = scopeUrl(cm.getTargetScope());
+      if (scope != null && vs.hasUrl() && (scope.equals(vs.getUrl()) || vs.getUrl().endsWith("/"+scope))) {
         addItem(items, "<li>ConceptMap: Translation target ConceptMap <a href=\""+(Utilities.isAbsoluteUrl(p) ? "" : prefix)+p+"\">"+cm.getName()+"</a> "+"</li>\r\n");
       }
     }
@@ -4801,8 +4814,8 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
         urls.add(ae.getUrl());
         ConceptMap cm = ae;
         s.append(" <tr><td><a href=\"").append(ae.getWebPath()).append("\">").append(cm.getId()).append("</a></td><td>").append(cm.getName()).append("</td>")
-        .append("<td><a href=\"").append(getValueSetRef("", cm.hasSourceScopeCanonicalType() ? (cm.getSourceScopeCanonicalType()).getValue() : cm.getSourceScopeUriType().asStringValue())).append("\">").append(describeValueSetByRef(cm.getSourceScope())).append("</a></td>")
-        .append("<td><a href=\"").append(getValueSetRef("", cm.hasTargetScopeCanonicalType() ? (cm.getTargetScopeCanonicalType()).getValue() : cm.getTargetScopeUriType().asStringValue())).append("\">").append(describeValueSetByRef(cm.getTargetScope())).append("</a></td></tr>\r\n");
+        .append("<td>").append(scopeLink("", cm.getSourceScope())).append("</td>")
+        .append("<td>").append(scopeLink("", cm.getTargetScope())).append("</td></tr>\r\n");
       }
     }
     s.append("</table>\r\n");
@@ -4836,7 +4849,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
     s.append("<table class=\"codes\">\r\n");
     s.append(" <tr><td><b>Name</b></td><td><b>Definition</b></td><td><b>Source</b></td></tr>\r\n");
     List<String> namespaces = new ArrayList<String>();
-    CanonicalResourceManager<ValueSet> vslist = new CanonicalResourceManager<ValueSet>(false, false);
+    CanonicalResourceManager<ValueSet> vslist = new CanonicalResourceManager<ValueSet>(false);
     for (String sn : definitions.getValuesets().keys()) {
       ValueSet vs = definitions.getValuesets().get(sn);
       if (vs.hasUrl() && isLocalResource(vs) && !isImplictValueSet(vs)) {
@@ -5340,7 +5353,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       ValueSetExpansionOutcome result = workerContext.expandVS(vs, true, hierarchy);
       if (result.getError() != null)
         return "<hr/>\r\n"+VS_INC_START+"<!--1-->"+processExpansionError(result.getError())+VS_INC_END;
-      ValueSet exp = result.getValueset();
+      ValueSet exp = result.getValueset().copy(Base.COPY_DATA); // the expansion is shared through the terminology cache, and frozen
       if (exp == vs)
         throw new Exception("Expansion cannot be the same instance");
       exp.setUserData(UserDataNames.EXPANSION_PURPOSE, "vsig");
@@ -5348,7 +5361,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       exp.setText(null);
       exp.setDescription("Value Set Contents (Expansion) for "+vs.present()+" at "+Config.DATE_FORMAT().format(new Date()));
       RenderingContext lrc = rc.copy(false);
-      new RendererFactory().factory(exp, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), exp));
+      new RendererFactory().factory(exp, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), exp));
       return "<hr/>\r\n"+VS_INC_START+""+new XhtmlComposer(XhtmlComposer.HTML).compose(exp.getText().getDiv())+VS_INC_END;
     } catch (Exception e) {
       return "<hr/>\r\n"+VS_INC_START+"<!--2-->"+processExpansionError(e.getMessage())+VS_INC_END;
@@ -5395,7 +5408,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       RenderingContext lrc = rc.copy(false).withLocale(null).setCopyButton(true);
       Narrative n = cs.getText();
       cs.setText(null);
-      new RendererFactory().factory(cs, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), cs));
+      new RendererFactory().factory(cs, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), cs));
       String x = new XhtmlComposer(XhtmlComposer.HTML).compose(cs.getText().getDiv());
       cs.setText(n);
       return x;      
@@ -5410,7 +5423,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
     vs1.setText(null);
     ImplementationGuideDefn ig = (ImplementationGuideDefn) vs.getUserData(ToolResourceUtilities.NAME_RES_IG);
     RenderingContext lrc = rc.copy(false).setLocalPrefix(prefix);
-    new RendererFactory().factory(vs1, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), vs1));
+    new RendererFactory().factory(vs1, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), vs1));
     return "<hr/>\r\n"+VS_INC_START+""+new XhtmlComposer(XhtmlComposer.HTML).compose(vs1.getText().getDiv())+VS_INC_END;
   }
 
@@ -8203,7 +8216,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
         b.append("<td style=\"border-bottom: 1px black solid\">");
         XhtmlNode div = new XhtmlNode(NodeType.Element, "div");
         RenderingContext lrc = rc.copy(false).setDefaultStandardsStatus(st);
-        new RendererFactory().factory(pp, lrc).buildNarrative(new RenderingStatus(), div, ResourceWrapper.forResource(lrc.getContextUtilities(), pp));
+        new RendererFactory().factory(pp, lrc).buildNarrative(new RenderingStatus(), div, ResourceWrapper.forResource(lrc.getWorker(), pp));
         b.append(new XhtmlComposer(false).compose(div));
         b.append("</td>");
         b.append("</tr>"); 
@@ -9480,7 +9493,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       }
     }
     for (CodeableConcept cc : mr.getJurisdictionList()) {
-      b.append("Country: "+gen.displayCodeableConcept(ResourceWrapper.forType(getRc().getContextUtilities(), cc)));
+      b.append("Country: "+gen.displayCodeableConcept(ResourceWrapper.forType(getRc().getWorker(), cc)));
     }
     if (mr.getExperimental()) {
       if (isTrialUse(mr))
@@ -10089,7 +10102,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
     StructureDefinitionRenderer sdr = new StructureDefinitionRenderer(rc);
     return new XhtmlComposer(XhtmlComposer.HTML).compose(sdr.generateExtensionTable(
             new RenderingStatus(), filename, ed, folders.dstDir, false, full.equals("true"), prefix, prefix,
-              null, getRc(), null, null, ResourceWrapper.forResource(rc.getContextUtilities(), ed), false));
+              null, getRc(), null, null, ResourceWrapper.forResource(rc.getWorker(), ed), false));
   }
 
   private String getTerminologyNotes(StructureDefinition profile, int level) throws FHIRException {
@@ -10150,8 +10163,9 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
   }
 
   private String getInvariantList(StructureDefinition profile) throws FHIRException, Exception {
-    List<String> txlist = new ArrayList<String>();
-    Map<String, List<ElementDefinitionConstraintComponent>> txmap = new HashMap<String, List<ElementDefinitionConstraintComponent>>();
+    // keyed by element, not by path: slices share a path, and each slice can carry its own constraints
+    List<ElementDefinition> txlist = new ArrayList<ElementDefinition>();
+    Map<ElementDefinition, List<ElementDefinitionConstraintComponent>> txmap = new HashMap<ElementDefinition, List<ElementDefinitionConstraintComponent>>();
     for (ElementDefinition ed : profile.getSnapshot().getElementList()) {
       if (!"0".equals(ed.getMax())) {
         List<ElementDefinitionConstraintComponent> list = new ArrayList<ElementDefinition.ElementDefinitionConstraintComponent>();
@@ -10161,8 +10175,8 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
           }
         }
         if (!list.isEmpty()) {
-          txlist.add(ed.getPath());
-          txmap.put(ed.getPath(), list);
+          txlist.add(ed);
+          txmap.put(ed, list);
         }
       }
     }
@@ -10172,11 +10186,12 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       StringBuilder b = new StringBuilder();
       b.append("<h4>Constraints</h4>\r\n");
       b.append("<table class=\"list\">\r\n");
-      b.append("<tr><td width=\"60\"><b>Id</b></td><td><b>Path</b></td><td><b>Details</b></td><td><b>Requirements</b></td></tr>\r\n");
-      for (String path : txlist)  {
-        List<ElementDefinitionConstraintComponent> invs = txmap.get(path);
+      b.append("<tr><td width=\"60\"><b>Id</b></td><td><b>Level</b></td><td><b>Path</b></td><td><b>Details</b></td><td><b>Requirements</b></td></tr>\r\n");
+      for (ElementDefinition ed : txlist)  {
+        String path = ed.hasId() ? ed.getId() : ed.getPath();
+        List<ElementDefinitionConstraintComponent> invs = txmap.get(ed);
         for (ElementDefinitionConstraintComponent inv : invs) {
-          b.append("<tr>"+presentLevel(inv)+" <td>").append(inv.getKey()).append("</td><td>").append(path).append("</td><td>").append(Utilities.escapeXml(inv.getHuman()))
+          b.append("<tr><td>").append(inv.getKey()).append("</td><td>").append(presentLevel(inv)).append("</td><td>").append(path).append("</td><td>").append(Utilities.escapeXml(inv.getHuman()))
           .append("<br/><a href=\"http://hl7.org/fhirpath\">Expression</a>: ").append(Utilities.escapeXml(inv.getExpression())).append("</td><td>").append(Utilities.escapeXml(inv.getRequirements()));
           if (inv.hasExtension(ExtensionDefinitions.EXT_BEST_PRACTICE_EXPLANATION)) 
             b.append(". This is (only) a best practice guideline because: <blockquote>"+processMarkdown("best practice guideline", inv.getExtensionString(ExtensionDefinitions.EXT_BEST_PRACTICE_EXPLANATION), "")+"</blockquote>");
@@ -10304,7 +10319,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       }
     } else {
       String[] parts = structure.getBaseDefinition().split("#");
-      StructureDefinition profile = new ProfileUtilities(workerContext, null, null).getProfile(structure, new UriType(parts[0]));
+      StructureDefinition profile = KindlingUtilities.profileUtilities(workerContext, null, null).getProfile(structure, new UriType(parts[0]));
       if (profile != null) {
         if (parts.length == 2) {
           return "<a href=\""+prefix+profile.getUserData("filename")+"."+parts[1]+".html\">the structure "+parts[1]+"</a> in <a href=\""+profile.getUserData("filename")+".html\">the "+profile.getName()+" profile</a>";
@@ -10319,7 +10334,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
   private String generateProfileStructureTable(ConstraintStructure profile, boolean diff, String filename, String baseName, String prefix) throws Exception {
     String fn = filename.contains(".") ? filename.substring(0, filename.indexOf('.')) : filename;
     String deffile = fn+"-definitions.html";
-    return new XhtmlComposer(XhtmlComposer.HTML).compose(new StructureDefinitionRenderer(rc).generateTable(new RenderingStatus(), deffile, profile.getResource(), diff, folders.dstDir, false, baseName, !diff, prefix, prefix, false, false, null, false, getRc(), "", ResourceWrapper.forResource(rc.getContextUtilities(), profile.getResource()), "sd"));
+    return new XhtmlComposer(XhtmlComposer.HTML).compose(new StructureDefinitionRenderer(rc).generateTable(new RenderingStatus(), deffile, profile.getResource(), diff, folders.dstDir, false, baseName, !diff, prefix, prefix, false, false, null, false, getRc(), "", ResourceWrapper.forResource(rc.getWorker(), profile.getResource()), "sd"));
   }
 
   private boolean isAggregationEndpoint(String name) {
@@ -10388,11 +10403,12 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       client = null;
     }
 
-    tcm = new TerminologyCacheManager(client.getServerVersion(), folders.rootDir, folders.ghOrg, folders.ghRepo, folders.ciDir, true);
-    log("Load Terminology Cache from "+tcm.getFolder(), LogMessageType.Process);
-    tcm.initializeForKindling();
+    // the terminology cache is a local folder that is kept between runs
+    String txCacheFolder = Utilities.path(folders.rootDir, "temp", "tx-cache");
+    FileUtilities.createDirectory(txCacheFolder);
+    log("Terminology Cache in "+txCacheFolder, LogMessageType.Process);
 
-    workerContext = new BuildWorkerContext(definitions, tcm.getFolder(), client, definitions.getCodeSystems(), definitions.getValuesets(), conceptMaps, profiles, guides, folders.rootDir);
+    workerContext = new BuildWorkerContext(definitions, txCacheFolder, client, definitions.getCodeSystems(), definitions.getValuesets(), conceptMaps, profiles, guides, folders.rootDir);
     workerContext.setDefinitions(definitions);
     workerContext.setLogger(this);
     workerContext.setAllowLoadingDuplicates(true);
@@ -10578,6 +10594,28 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
 
   public List<String> getSuppressedMessages() {
     return suppressedMessages;
+  }
+
+  /** the texts from suppressed-errors.txt: an error whose message contains one of them isn't reported (see isSuppressedError) */
+  public List<String> getSuppressedErrors() {
+    return suppressedErrors;
+  }
+
+  /**
+   * Whether this is an error that suppressed-errors.txt says not to report: an error (or fatal error) whose message
+   * contains one of the texts in the file. These are errors that are known, and that can't be fixed in the
+   * specification itself yet (e.g. waiting for a new release of a package that the build depends on)
+   */
+  public boolean isSuppressedError(ValidationMessage vm) {
+    if (suppressedErrors.isEmpty() || vm.getMessage() == null || !(vm.getLevel() == IssueSeverity.ERROR || vm.getLevel() == IssueSeverity.FATAL)) {
+      return false;
+    }
+    for (String s : suppressedErrors) {
+      if (vm.getMessage().contains(s)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public void loadSnomed() throws Exception {
@@ -10822,7 +10860,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
 
     if (!url.startsWith("#")) {
       String[] path = url.split("#");
-      profile = new ProfileUtilities(workerContext, null, null).getProfile(null, new UriType(path[0]));
+      profile = KindlingUtilities.profileUtilities(workerContext, null, null).getProfile(null, new UriType(path[0]));
       //      if (profile == null && url.startsWith("StructureDefinition/"))
       //        return "hspc-"+url.substring(8)+".html|"+url.substring(8);
     }
@@ -11330,7 +11368,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
 
       if (result.getValueset() == null)
         return "<hr/>\r\n"+VS_INC_START+"<!--4-->"+processExpansionError("(no error returned)")+VS_INC_END;
-      ValueSet exp = result.getValueset();
+      ValueSet exp = result.getValueset().copy(Base.COPY_DATA); // the expansion is shared through the terminology cache, and frozen
       if (exp == vs)
         throw new Exception("Expansion cannot be the same instance");
       exp.setUserData(UserDataNames.EXPANSION_PURPOSE, purpose);
@@ -11343,7 +11381,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       sini.setIntegerProperty("valuesets", vs.getId(), i, null);
       sini.save();
       RenderingContext lrc = rc.copy(false).setLocalPrefix(prefix).withMode(ResourceRendererMode.END_USER);
-      new RendererFactory().factory(exp, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), exp));
+      new RendererFactory().factory(exp, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), exp));
       return "<hr/>\r\n"+VS_INC_START+""+new XhtmlComposer(XhtmlComposer.HTML).compose(exp.getText().getDiv())+VS_INC_END;
     } catch (Exception e) {
       // e.printStackTrace();
@@ -11882,7 +11920,6 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
   }
 
   private IHostApplicationServices evaluationContext;
-  private TerminologyCacheManager tcm;
   private NpmPackage utg;
   private NpmPackage ext;
   private NpmPackage dicom;
@@ -12197,11 +12234,6 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
     return t;
   }
 
-  public void commitTerminologyCache(String token) throws IOException {
-    tcm.commit(token);
-
-  }
-
   @Override
   public boolean isPrimitiveType(String typeSimple) {
     throw new NotImplementedException("Not implemented");
@@ -12277,7 +12309,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       if (ex != null) {
         try {
           return new ResourceWithReference(ResourceReferenceKind.EXTERNAL, url, ex.getTitle()+".html",
-                  ResourceWrapper.forResource(rc.getContextUtilities(), ex.getElement()));
+                  ResourceWrapper.forResource(rc.getWorker(), ex.getElement()));
         } catch (Exception e) {
           e.printStackTrace();
         }
@@ -12292,7 +12324,7 @@ public class PageProcessor implements Logger, ProfileKnowledgeProvider, IReferen
       if (ex != null) {
         try {
           return new ResourceWithReference(ResourceReferenceKind.EXTERNAL, url, ex.getTitle()+".html", 
-              ResourceWrapper.forResource(rc.getContextUtilities(), ex.getElement()));
+              ResourceWrapper.forResource(rc.getWorker(), ex.getElement()));
         } catch (Exception e) {
           e.printStackTrace();
         }

@@ -24,6 +24,7 @@ import org.hl7.fhir.definitions.model.WorkGroup;
 import org.hl7.fhir.definitions.parsers.spreadsheets.OldSpreadsheetParser;
 import org.hl7.fhir.services.conformance.profile.ProfileKnowledgeProvider;
 import org.hl7.fhir.services.conformance.profile.ProfileUtilities;
+import org.hl7.fhir.tools.publisher.KindlingUtilities;
 import org.hl7.fhir.standalone.context.CanonicalResourceManager;
 import org.hl7.fhir.model.extensions.ExtensionUtilities;
 import org.hl7.fhir.model.core.formats.XmlParser;
@@ -211,7 +212,7 @@ return null;
         } else if (rt.equals("StructureDefinition")) {
           StructureDefinition sd;
           sd = (StructureDefinition) new XmlParser(context.getModelContext()).parse(new CSFileInputStream(fn));
-          new ProfileUtilities(context, null, pkp).setIds(sd, false);
+          KindlingUtilities.profileUtilities(context, null, pkp).setIds(sd, false);
           if (sd.getKind() == StructureDefinitionKind.LOGICAL) {
             fn = new CSFile(Utilities.path(myRoot, r.getReference().getReference()));
             LogicalModel lm = new LogicalModel(sd);

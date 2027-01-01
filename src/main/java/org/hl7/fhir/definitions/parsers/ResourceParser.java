@@ -46,6 +46,7 @@ import org.hl7.fhir.model.utilities.ValueSetUtilities;
 import org.hl7.fhir.model.utilities.formats.OutputStyle;
 import org.hl7.fhir.r5.utils.BuildExtensions;
 import org.hl7.fhir.services.conformance.profile.ProfileUtilities;
+import org.hl7.fhir.tools.publisher.KindlingUtilities;
 import org.hl7.fhir.standalone.context.CanonicalResourceManager;
 import org.hl7.fhir.model.extensions.ExtensionUtilities;
 import org.hl7.fhir.model.core.formats.JsonParser;
@@ -485,7 +486,7 @@ public class ResourceParser {
     //   private ElementDefn template;
     //   private Map<String, PointSpec> layout = new HashMap<String, PointSpec>();
     
-    ProfileUtilities pu = new ProfileUtilities(context, null, null);
+    ProfileUtilities pu = KindlingUtilities.profileUtilities(context, null, null);
     r.setRoot(parseTypeDefinition(pu, sd.getDifferential().getElementFirstRep(), sd));
     r.getRoot().setRequirements(r.getRequirements());
     if (r.isAbstract()) {
