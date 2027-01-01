@@ -1,8 +1,10 @@
 package org.hl7.fhir.definitions.parsers;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.hl7.fhir.model.Base;
 import org.hl7.fhir.model.Factory;
@@ -309,6 +311,16 @@ public class CodeListToValueSetParser {
       for (ConceptReferenceComponent c : cc.getConceptList()) {
         processV3Map(cm, cc.getSystem(), c.getCode(), c.getUserString("v2"));
       }
+    // the target scope is the one v3 value set, which only has the codes of its own code system: when the map also
+    // goes to another code system (e.g. NullFlavor.UNK for 'unknown'), the targets aren't all in that value set, so
+    // the map doesn't claim that they are
+    Set<String> targetSystems = new HashSet<>();
+    for (ConceptMapGroupComponent grp : cm.getGroupList()) {
+      targetSystems.add(grp.getTarget());
+    }
+    if (targetSystems.size() > 1) {
+      cm.setTargetScope(null);
+    }
     maps.see(cm, packageInfo);
   }
 

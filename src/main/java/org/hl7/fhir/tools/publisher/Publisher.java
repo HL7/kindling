@@ -28,6 +28,7 @@ package org.hl7.fhir.tools.publisher;
  POSSIBILITY OF SUCH DAMAGE.
 
  */
+import org.hl7.fhir.validation.ValidatorSession;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
@@ -62,6 +63,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 
 import javax.xml.XMLConstants;
@@ -82,11 +84,6 @@ import javax.xml.validation.Validator;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.tools.ant.DirectoryScanner;
-import org.eclipse.jgit.api.Git;
-import org.eclipse.jgit.api.errors.GitAPIException;
-import org.eclipse.jgit.lib.Ref;
-import org.eclipse.jgit.transport.RemoteConfig;
-import org.eclipse.jgit.transport.URIish;
 import org.hl7.fhir.convertors.factory.VersionConvertorFactory_40_50;
 import org.hl7.fhir.convertors.factory.VersionConvertorFactory_40_N;
 import org.hl7.fhir.convertors.SpecDifferenceEvaluator;
@@ -156,7 +153,7 @@ import org.hl7.fhir.r5.utils.BuildExtensions;
 import org.hl7.fhir.services.conformance.ShExGenerator;
 import org.hl7.fhir.services.conformance.ShExGeneratorBase.HTMLLinkPolicy;
 import org.hl7.fhir.services.conformance.profile.ProfileUtilities;
-import org.hl7.fhir.services.context.ContextUtilities;
+import org.hl7.fhir.services.utilities.StructureDefinitionUtilities;
 import org.hl7.fhir.services.elementmodel.ElementModelUtilities;
 import org.hl7.fhir.services.elementmodel.Manager;
 import org.hl7.fhir.services.elementmodel.ParserBase;
@@ -275,6 +272,7 @@ import org.hl7.fhir.utilities.xhtml.XhtmlParser;
 import org.hl7.fhir.utilities.xml.XMLUtil;
 import org.hl7.fhir.utilities.xml.XhtmlGenerator;
 import org.hl7.fhir.utilities.xml.XmlGenerator;
+import org.hl7.fhir.validation.ValidationFrame;
 import org.hl7.fhir.validation.ValidatorSettings;
 import org.hl7.fhir.validation.profile.ProfileValidator;
 import org.stringtemplate.v4.ST;
@@ -508,6 +506,43 @@ public class Publisher implements URIResolver, SectionNumberer {
   private boolean noSound;
   private boolean doValidate;
   private String validateId;
+  private int threads = 1; // -threads: how many threads validate the examples at the end of the build
+
+  /** what "*" in fhir-settings.json comes to, on a machine with at least that many cores: more threads than this gain very little */
+  private static final int OPTIMAL_THREADS = 10;
+
+  /**
+   * How many threads validate the examples. -threads {n} is the user's number, whatever the machine has;
+   * -threaded is one thread per core. If neither is on the command line, the "threads" setting in
+   * fhir-settings.json applies (the same setting the IG publisher uses): a number, which is used as it is
+   * (0 is one thread), or "*", which is OPTIMAL_THREADS threads, or one per core if the machine has fewer
+   * cores than that. With none of those, one thread.
+   *
+   * @param cores the number of cores (Runtime.availableProcessors())
+   * @param setting the "threads" setting from fhir-settings.json; null if there isn't one
+   */
+  static int threadsFor(String[] args, int cores, String setting) throws Exception {
+    if (hasParam(args, "-threads")) {
+      String t = getNamedParam(args, "-threads");
+      if (!Utilities.isInteger(t) || Integer.parseInt(t) < 1) {
+        throw new Exception("The value for -threads must be a whole number, 1 or more (found '"+t+"')");
+      }
+      return Integer.parseInt(t);
+    }
+    if (hasParam(args, "-threaded")) {
+      return Math.min(OPTIMAL_THREADS, cores);
+    }
+    if (setting == null) {
+      return 1;
+    }
+    if ("*".equals(setting.trim())) {
+      return Math.max(1, Math.min(OPTIMAL_THREADS, cores));
+    }
+    if (!Utilities.isInteger(setting.trim()) || Integer.parseInt(setting.trim()) < 0) {
+      throw new Exception("\"threads\" in fhir-settings.json must be a whole number, 0 or more, or \"*\" (found '"+setting+"')");
+    }
+    return Math.max(1, Integer.parseInt(setting.trim()));
+  }
 
   private Validator mappingExceptionsValidator;
 
@@ -543,6 +578,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     if (hasParam(args, "-url"))
       pub.page.setWebLocation(getNamedParam(args, "-url"));
     pub.validateId = getNamedParam(args, "-validate");
+    pub.threads = threadsFor(args, Runtime.getRuntime().availableProcessors(), FhirSettings.getThreads());
     String dir = hasParam(args, "-folder") ? getNamedParam(args, "-folder") : System.getProperty("user.dir");
     pub.outputdir = hasParam(args, "-output") ? getNamedParam(args, "-output") : null; 
     pub.page.setCIBuild(dir.contains("/ubuntu/agents/") || dir.contains("azure-pipelines"));
@@ -585,58 +621,6 @@ public class Publisher implements URIResolver, SectionNumberer {
       }
     }
     return null;
-  }
-
-  private void checkGit(String folder) throws IOException, GitAPIException {
-    // this is how we find out about the git info on the CI-build
-    String srcRepo = System.getenv("SYSTEM_PULLREQUEST_SOURCEREPOSITORYURI");
-    String srcBranch = System.getenv("SYSTEM_PULLREQUEST_SOURCEBRANCH");
-    String ciBranch = System.getenv("CI_BRANCH_DIRECTORY");
-    System.out.println("CI_BRANCH_DIRECTORY=" + ciBranch);
-    if (srcRepo != null && srcBranch != null && ciBranch != null) {
-      if (srcRepo.contains("github.com")) {
-        processGitHubUrl(srcRepo);
-        page.getFolders().ghBranch = srcBranch;
-        page.getFolders().ciDir = ciBranch;
-        System.out.println("This is a CI build from GitHub Repository: https://github.com/"+page.getFolders().ghOrg+"/"+page.getFolders().ghRepo+"/"+page.getFolders().ghBranch);
-        return;
-      }
-    }
-    
-    try {
-      Git git = Git.open(new File(folder));
-      for (RemoteConfig rc : git.remoteList().call()) {
-        for (URIish u : rc.getURIs()) {
-          String url = u.toString();        
-          if (url.contains("github.com")) {
-            processGitHubUrl(url);  
-            List<Ref> branches = git.branchList().call();
-            for (Ref ref : branches) {
-              page.getFolders().ghBranch = ref.getName().substring(ref.getName().lastIndexOf("/") + 1, ref.getName().length());
-              // We won't have an explicit CI dir, so set this to ghBranch
-              page.getFolders().ciDir = page.getFolders().ghBranch;
-              System.out.println("This is a GitHub Repository: https://github.com/"+page.getFolders().ghOrg+"/"+page.getFolders().ghRepo+"/"+page.getFolders().ghBranch);
-              return;
-            }          
-          }
-        }
-      }
-      System.out.println("This is not a GitHub Repository");
-    } catch (Exception e) {
-      System.out.println("This is not a GitHub Repository ("+e.getMessage()+")");
-    }
-    page.getFolders().ghOrg = null;
-    page.getFolders().ghRepo = null;
-  }
-
-  public void processGitHubUrl(String url) {
-    String[] up = url.split("\\/");
-    int b = Utilities.findinList(up, "github.com");
-    page.getFolders().ghOrg = up[b+1];
-    if (page.getFolders().ghOrg.contains(":")) {
-      page.getFolders().ghOrg = page.getFolders().ghOrg.substring(page.getFolders().ghOrg.lastIndexOf(":")+1);
-    }
-    page.getFolders().ghRepo = up[b+2].replace(".git", "");
   }
 
   private static String toMB(long maxMemory) {
@@ -702,13 +686,13 @@ public class Publisher implements URIResolver, SectionNumberer {
     try {
       tester.initialTests();
       page.setFolders(new FolderManager(folder, outputdir));
-      checkGit(folder);
       loadMappingExceptionsSchema(folder);
       if (!initialize(folder))
         throw new Exception("Unable to publish as preconditions aren't met");
 
       cache = new IniFile(page.getFolders().rootDir + "temp" + File.separator + "build.cache");
       loadSuppressedMessages(page.getFolders().rootDir);
+      loadSuppressedErrors(page.getFolders().rootDir);
       boolean doAny = false;
       for (String n : dates.keySet()) {
         Long d = cache.getLongProperty("dates", n);
@@ -800,6 +784,8 @@ public class Publisher implements URIResolver, SectionNumberer {
       processProfiles();
       validate2();
       checkAllOk();
+      populateFHIRTypesCodeSystem();
+
       startValidation();
 
       if (isGenerate) {
@@ -813,15 +799,7 @@ public class Publisher implements URIResolver, SectionNumberer {
       if (doValidate)
         validationProcess();
       page.saveSnomed();
-      // NB: this has to stay ahead of commitTerminologyCache below, which zips the cache
-      // folder up off the disk - anything still held in memory would not make it into the
-      // committed cache.
       page.getWorkerContext().saveCache();
-      if (isGenerate && buildFlags.get("all")) {
-        if (FhirSettings.hasApiKey("tx.fhir.org")) {
-          page.commitTerminologyCache(FhirSettings.getApiKey("tx.fhir.org"));
-        }
-      }
       
       processWarnings(false);
       if (isGenerate && buildFlags.get("all"))
@@ -988,6 +966,7 @@ public class Publisher implements URIResolver, SectionNumberer {
   private void startValidation() throws FileNotFoundException, IOException, Exception {
     page.log(".. Set up Validator", LogMessageType.Process);
     ei = new ExampleInspector(page.getWorkerContext(), page, page.getFolders().dstDir, Utilities.path(page.getFolders().rootDir, "tools", "schematron"), page.getValidationErrors(), page.getDefinitions(), page.getVersion());
+    ei.setSuppressedErrors(page::isSuppressedError);
     ei.prepare();
 
   }
@@ -1068,14 +1047,14 @@ public class Publisher implements URIResolver, SectionNumberer {
             for (String t : td.getTargets()) {
               String tn = tail(t);
               if (tn.equals("Resource")) {
-                for (String s : cu.getConcreteResources()) {
+                for (String s : page.getWorkerContext().typeServices().getConcreteResourceNames()) {
                   if (page.getWorkerContext().getResourceNames().contains(s)
                   &&  !sp.hasTarget(s)) {
                     sp.addTarget(s);
                   }
                 }
               } else if (tn.equals("CanonicalResource")) {
-                for (String s : cu.getCanonicalResourceNames()) {
+                for (String s : page.getWorkerContext().typeServices().getCanonicalResourceNames()) {
                   if (page.getWorkerContext().getResourceNames().contains(s)
                   &&  !sp.hasTarget(s)) {
                     sp.addTarget(s);
@@ -1398,6 +1377,32 @@ public class Publisher implements URIResolver, SectionNumberer {
   }
 
   @SuppressWarnings("unchecked")
+  /**
+   * The examples of StructureDefinition are profiles too, but they aren't part of the specification's own
+   * definitions, so nothing above generates a snapshot for them. Any that is a constraint and has no
+   * snapshot gets one here, so that it is published with one.
+   */
+  private void processExampleProfiles() throws Exception {
+    page.log(" ...process profiles (examples)", LogMessageType.Process);
+    ResourceDefn rd = page.getDefinitions().getResourceByName("StructureDefinition");
+    for (Example e : rd.getExamples()) {
+      if (e.getElement() == null || !"StructureDefinition".equals(e.getElement().fhirType())) {
+        continue;
+      }
+      org.hl7.fhir.services.elementmodel.ObjectConverter converter = new org.hl7.fhir.services.elementmodel.ObjectConverter(page.getWorkerContext());
+      StructureDefinition sd = (StructureDefinition) converter.convert(e.getElement());
+      if (sd.getDerivation() != TypeDerivationRule.CONSTRAINT || sd.hasSnapshot() || !sd.hasBaseDefinition()) {
+        continue;
+      }
+      StructureDefinition base = KindlingUtilities.profileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).getProfile(null, sd.getBaseDefinitionElement());
+      if (base == null) {
+        throw new Exception("Unable to find the base definition "+sd.getBaseDefinition()+" for the example profile "+e.getTitle());
+      }
+      KindlingUtilities.profileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).setNewSlicingProcessing(true).generateSnapshot(base, sd, sd.getUrl(), "http://hl7.org/fhir", sd.getName());
+      e.setElement(converter.convert(sd));
+    }
+  }
+
   private void processProfiles() throws Exception {
     page.log(" ...process profiles (base)", LogMessageType.Process);
     // first, for each type and resource, we build it's master profile
@@ -1484,6 +1489,8 @@ public class Publisher implements URIResolver, SectionNumberer {
       }
     }
 
+    processExampleProfiles();
+
     // now, validate the profiles
     page.log(" ...Validate Definitions", LogMessageType.Process);
     for (Profile ap : page.getDefinitions().getPackList())
@@ -1508,7 +1515,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     for (StructureDefinition sd : page.getProfiles().getList()) {
       page.getWorkerContext().cacheResource(sd);
     }
-        
+
     checkAllOk();
   }
 
@@ -1530,7 +1537,7 @@ public class Publisher implements URIResolver, SectionNumberer {
       fixBinding(e, ex.getUrl());
     }
     StructureDefinition bd = page.getDefinitions().getSnapShotForBase(ex.getBaseDefinition());
-    new ProfileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).setNewSlicingProcessing(true).generateSnapshot(bd, ex, ex.getUrl(), null, ex.getName());
+    KindlingUtilities.profileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).setNewSlicingProcessing(true).generateSnapshot(bd, ex, ex.getUrl(), null, ex.getName());
   }
   
   private void fixBinding(ElementDefinition e, String url) throws Exception {
@@ -1554,9 +1561,9 @@ public class Publisher implements URIResolver, SectionNumberer {
 
   private void validateProfile(ConstraintStructure p) throws Exception {
     if (pv == null) {
-      pv = new ProfileValidator(page.getWorkerContext(), new ValidatorSettings(), null, null);
+      pv = new ProfileValidator(page.getWorkerContext(), null);
     }
-    page.getValidationErrors().addAll(pv.validate(p.getResource(), true));
+    page.getValidationErrors().addAll(pv.validate(new ValidationFrame(new ValidatorSession(), new ArrayList<>()), p.getResource(), true));
   }
 
   private void genProfiledTypeProfile(ProfiledType pt) throws Exception {
@@ -1642,7 +1649,7 @@ public class Publisher implements URIResolver, SectionNumberer {
       if (profile.getResource().hasBaseDefinition() && !profile.getResource().hasSnapshot()) {
         // cause it probably doesn't, coming from the profile directly
         StructureDefinition base = getSnapShotForProfile(profile.getResource().getBaseDefinition());
-        new ProfileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).setNewSlicingProcessing(true).generateSnapshot(base, profile.getResource(), profile.getResource().getBaseDefinition().split("#")[0], null, profile.getResource().getName());
+        KindlingUtilities.profileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).setNewSlicingProcessing(true).generateSnapshot(base, profile.getResource(), profile.getResource().getBaseDefinition().split("#")[0], null, profile.getResource().getName());
       }
       page.getProfiles().see(profile.getResource(), page.packageInfo());
     }
@@ -1663,7 +1670,7 @@ public class Publisher implements URIResolver, SectionNumberer {
       throw new Exception("unable to find base profile "+diff.getBaseDefinition()+" for "+diff.getUrl());
     }
     List<String> errors = new ArrayList<String>();
-    new ProfileUtilities(page.getWorkerContext(), null, page).sortDifferential(base, diff, diff.getName(), errors, false);
+    KindlingUtilities.profileUtilities(page.getWorkerContext(), null, page).sortDifferential(base, diff, diff.getName(), errors, false);
 //    if (errors.size() > 0)
 //      throw new Exception("Error sorting profile "+diff.getName()+": "+errors.toString());
   }
@@ -1683,7 +1690,7 @@ public class Publisher implements URIResolver, SectionNumberer {
       } //else 
 //        throw new Exception("unable to find base definition for "+name);
     }
-    StructureDefinition p = new ProfileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).getProfile(null, new UriType(parts[0]));
+    StructureDefinition p = KindlingUtilities.profileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).getProfile(null, new UriType(parts[0]));
     if (p == null)
       throw new Exception("unable to find base definition for "+base);
     if (parts.length == 1) {
@@ -1713,8 +1720,8 @@ public class Publisher implements URIResolver, SectionNumberer {
       // cause it probably doesn't, coming from the profile directly
       StructureDefinition base = getIgProfile(ae.getBaseDefinition());
       if (base == null)
-        base = new ProfileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).getProfile(null, ae.getBaseDefinitionElement());
-      new ProfileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).setNewSlicingProcessing(true).generateSnapshot(base, ae, ae.getBaseDefinition().split("#")[0], "http://hl7.org/fhir", ae.getName());
+        base = KindlingUtilities.profileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).getProfile(null, ae.getBaseDefinitionElement());
+      KindlingUtilities.profileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).setNewSlicingProcessing(true).generateSnapshot(base, ae, ae.getBaseDefinition().split("#")[0], "http://hl7.org/fhir", ae.getName());
       page.getProfiles().see(ae, page.packageInfo());
     }
   }
@@ -1776,6 +1783,27 @@ public class Publisher implements URIResolver, SectionNumberer {
     r.close();
   }
 
+  /**
+   * Reads suppressed-errors.txt, if there is one (next to suppressed-messages.txt, or in the source folder): one text
+   * per line, and an error whose message contains one of them isn't reported, and doesn't stop the build. Blank lines
+   * and lines that start with # are ignored
+   */
+  private void loadSuppressedErrors(String rootDir) throws Exception {
+    File f = new CSFile(rootDir + "suppressed-errors.txt");
+    if (!f.exists()) {
+      f = new CSFile(Utilities.path(rootDir, "source", "suppressed-errors.txt"));
+    }
+    if (!f.exists()) {
+      return;
+    }
+    for (String line : FileUtilities.fileToString(f).replace("\r", "").split("\n")) {
+      if (!line.trim().isEmpty() && !line.trim().startsWith("#")) {
+        page.getSuppressedErrors().add(line.trim());
+      }
+    }
+    page.log("Suppressing errors that match "+page.getSuppressedErrors().size()+" text(s) in "+f.getName(), LogMessageType.Process);
+  }
+
   private void loadValueSets1() throws Exception {
 
     page.log(" ...vocab #1", LogMessageType.Process);
@@ -1823,7 +1851,7 @@ public class Publisher implements URIResolver, SectionNumberer {
 
   private void populateFHIRTypesCodeSystem() {
     CodeSystem cs = page.getWorkerContext().fetchCodeSystem("http://hl7.org/fhir/fhir-types");
-    List<StructureDefinition> types = new ContextUtilities(page.getWorkerContext()).allStructures();
+    List<StructureDefinition> types = StructureDefinitionUtilities.allStructures(page.getWorkerContext());
     addTypes(cs, page.getWorkerContext().fetchTypeDefinition("Base"), cs.getConceptList(), types, new HashSet<>());
     CodeSystemUtilities.sortAllCodes(cs);
     
@@ -1866,7 +1894,7 @@ public class Publisher implements URIResolver, SectionNumberer {
   }
 
   private void listAllResources(ConceptSetComponent inc) {
-    for (StructureDefinition sd : new ContextUtilities(page.getWorkerContext()).allStructures()) {
+    for (StructureDefinition sd : StructureDefinitionUtilities.allStructures(page.getWorkerContext())) {
       if (sd.getDerivation() == TypeDerivationRule.SPECIALIZATION && sd.getKind() == StructureDefinitionKind.RESOURCE) {
         inc.addConcept().setCode(sd.getType());
       }
@@ -1874,7 +1902,7 @@ public class Publisher implements URIResolver, SectionNumberer {
   }
 
   private void listConcreteResources(ConceptSetComponent inc) {
-    for (StructureDefinition sd : new ContextUtilities(page.getWorkerContext()).allStructures()) {
+    for (StructureDefinition sd : StructureDefinitionUtilities.allStructures(page.getWorkerContext())) {
       if (sd.getDerivation() == TypeDerivationRule.SPECIALIZATION && !sd.getAbstract() && sd.getKind() == StructureDefinitionKind.RESOURCE) {
         inc.addConcept().setCode(sd.getType());
       }
@@ -1882,7 +1910,7 @@ public class Publisher implements URIResolver, SectionNumberer {
   }
 
   private void listConcreteTypes(ConceptSetComponent inc) {
-    for (StructureDefinition sd : new ContextUtilities(page.getWorkerContext()).allStructures()) {
+    for (StructureDefinition sd : StructureDefinitionUtilities.allStructures(page.getWorkerContext())) {
       if (sd.getDerivation() == TypeDerivationRule.SPECIALIZATION && !sd.getAbstract() && sd.getKind() != StructureDefinitionKind.LOGICAL) {
         inc.addConcept().setCode(sd.getType());
       }
@@ -2232,7 +2260,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     }
     cpd.setWebPath("compartmentdefinition-"+c.getName()+".html");
     RenderingContext lrc = page.getRc().copy(false).setLocalPrefix("");
-    new RendererFactory().factory(cpd, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), cpd));
+    new RendererFactory().factory(cpd, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), cpd));
     serializeResource(cpd, "compartmentdefinition-" + c.getName().toLowerCase(), "Compartment Definition for "+c.getName(), "resource-instance:CompartmentDefinition", wg("fhir"));
 
     FileUtilities.copyFile(new CSFile(page.getFolders().dstDir + "compartmentdefinition-" + c.getName().toLowerCase() + ".xml"), new CSFile(page.getFolders().dstDir + "examples" + File.separator
@@ -2381,7 +2409,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     if (register) {
       RenderingContext lrc = page.getRc().copy(false).setLocalPrefix("");
       lrc.setRules(GenerationRules.VALID_RESOURCE);
-      new RendererFactory().factory(cpbs, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), cpbs));
+      new RendererFactory().factory(cpbs, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), cpbs));
       String fName = "capabilitystatement-" + name;
       fixCanonicalResource(cpbs, fName);
       serializeResource(cpbs, fName, "Base Capability Statement", "resource-instance:CapabilityStatement", wg("fhir"));
@@ -2392,7 +2420,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     if (buildFlags.get("all")) {
       RenderingContext lrc = page.getRc().copy(false).setLocalPrefix("");
       lrc.setRules(GenerationRules.VALID_RESOURCE);
-      new RendererFactory().factory(cpbs, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), cpbs));
+      new RendererFactory().factory(cpbs, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), cpbs));
       deletefromFeed("CapabilityStatement", name, page.getResourceBundle());
       addToResourceFeed(cpbs, page.getResourceBundle());
     }
@@ -2594,7 +2622,7 @@ public class Publisher implements URIResolver, SectionNumberer {
 
   private void validate2() throws Exception {
     page.log("Validating (2)", LogMessageType.Process);
-    ProfileValidator valp = new ProfileValidator(page.getWorkerContext(), new ValidatorSettings(), null, null);
+    ProfileValidator valp = new ProfileValidator(page.getWorkerContext(), null);
 
     for (String rname : page.getDefinitions().sortedResourceNames()) {
       ResourceDefn r = page.getDefinitions().getResources().get(rname);
@@ -2613,7 +2641,7 @@ public class Publisher implements URIResolver, SectionNumberer {
 //    page.getCollectedValidationErrors().addAll(page.getValidationErrors());
     boolean mustDie = false;
     for (ValidationMessage e : page.getValidationErrors()) {
-      if (e.getLevel() == IssueSeverity.ERROR || e.getLevel() == IssueSeverity.FATAL) {
+      if ((e.getLevel() == IssueSeverity.ERROR || e.getLevel() == IssueSeverity.FATAL) && !page.isSuppressedError(e)) {
         page.log(e.summary(), LogMessageType.Error);
         mustDie = true;
       }
@@ -2640,7 +2668,7 @@ public class Publisher implements URIResolver, SectionNumberer {
       s.write(new String(XsltUtilities.saxonTransform(page.getFolders().dstDir + "profiles-others.xml", xslt)));
     } catch (Exception e) {
       for (ValidationMessage err : page.getValidationErrors()) {
-        if (!page.getSuppressedMessages().contains(err.getDisplay()))
+        if (!page.getSuppressedMessages().contains(err.getDisplay()) && !page.isSuppressedError(err))
           System.out.println(err.summary());
       }
       System.out.println("WARNING: Unable to create warnings file - one or more profiles-* files unavailable or invalid");
@@ -2649,7 +2677,7 @@ public class Publisher implements URIResolver, SectionNumberer {
 
     
     for (ValidationMessage e : page.getValidationErrors()) {
-      if (!page.getSuppressedMessages().contains(e.getDisplay()))
+      if (!page.getSuppressedMessages().contains(e.getDisplay()) && !page.isSuppressedError(e))
         s.write(e.toXML());
     }
 
@@ -2679,8 +2707,11 @@ public class Publisher implements URIResolver, SectionNumberer {
     int i = 0;
     int w = 0;
     int ee = 0;
+    int suppressed = 0;
     for (ValidationMessage e : page.getValidationErrors()) {
-      if (e.getLevel() == IssueSeverity.ERROR || e.getLevel() == IssueSeverity.FATAL) {
+      if (page.isSuppressedError(e)) {
+        suppressed++;
+      } else if (e.getLevel() == IssueSeverity.ERROR || e.getLevel() == IssueSeverity.FATAL) {
         ee++;
         page.log(e.summary(), LogMessageType.Hint);
       } else if (e.getLevel() == IssueSeverity.WARNING) {
@@ -2688,6 +2719,9 @@ public class Publisher implements URIResolver, SectionNumberer {
       } else if (e.getLevel() == IssueSeverity.INFORMATION) {
         i++;
       }
+    }
+    if (suppressed > 0) {
+      page.log(suppressed+" error(s) not reported: suppressed by suppressed-errors.txt", LogMessageType.Hint);
     }
     page.getQa().setCounts(ee, w, i);
   }
@@ -2912,9 +2946,7 @@ public class Publisher implements URIResolver, SectionNumberer {
 
 
   private void produceSpecification() throws Exception {
-    populateFHIRTypesCodeSystem();
 
-    cu = new ContextUtilities(page.getWorkerContext());
 
     testInvariants();
     testSearchParameters();
@@ -2934,7 +2966,7 @@ public class Publisher implements URIResolver, SectionNumberer {
         page.getFolders().srcDir, page.getVersion(), Config.DATE_FORMAT().format(page.getGenDate().getTime()), page.getWorkerContext());
 
     List<StructureDefinition> list = new ArrayList<StructureDefinition>();
-    for (StructureDefinition sd : new ContextUtilities(page.getWorkerContext()).allStructures()) {
+    for (StructureDefinition sd : StructureDefinitionUtilities.allStructures(page.getWorkerContext())) {
         if (sd.getKind() == StructureDefinition.StructureDefinitionKind.LOGICAL)
           // Skip logical models
           continue;
@@ -2952,7 +2984,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     GraphQLSchemaGenerator gql = new GraphQLSchemaGenerator(page.getWorkerContext(), page.getVersion().toCode());
     gql.generateTypes(new FileOutputStream(Utilities.path(page.getFolders().dstDir, "types.graphql")));
     Set<String> names = new HashSet<String>();
-    for (StructureDefinition sd : new ContextUtilities(page.getWorkerContext()).allStructures()) {
+    for (StructureDefinition sd : StructureDefinitionUtilities.allStructures(page.getWorkerContext())) {
       if (sd.getKind() == StructureDefinitionKind.RESOURCE && sd.getAbstract() == false && sd.getDerivation() == TypeDerivationRule.SPECIALIZATION && !names.contains(sd.getUrl())) {
         String filename = Utilities.path(page.getFolders().dstDir, sd.getName().toLowerCase() + ".graphql");
         names.add(sd.getUrl());
@@ -3837,7 +3869,7 @@ public class Publisher implements URIResolver, SectionNumberer {
 
   private void produceConceptMap(ConceptMap cm, ResourceDefn rd, SectionTracker st) throws Exception {
     RenderingContext lrc = page.getRc().copy(false).setLocalPrefix("");
-    new RendererFactory().factory(cm, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), cm));
+    new RendererFactory().factory(cm, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), cm));
     String n = cm.getWebPath();
     String fName = FileUtilities.changeFileExt(n,"");
     fixCanonicalResource(cm, fName);
@@ -3923,7 +3955,7 @@ public class Publisher implements URIResolver, SectionNumberer {
   private void produceSpecMap() throws IOException {
     SpecMapManager spm = new SpecMapManager("hl7.fhir.core", page.getVersion().toCode(), page.getVersion().toCode(), page.getBuildId(), page.getGenDate(), page.getWebLocation());
         
-    for (StructureDefinition sd : new ContextUtilities(page.getWorkerContext()).allStructures()) {
+    for (StructureDefinition sd : StructureDefinitionUtilities.allStructures(page.getWorkerContext())) {
       if (sd.hasWebPath() && !page.isExtensionPack(sd)) {
         spm.path(sd.getUrl(), sd.getWebPath().replace("\\", "/"));
         spm.target(sd.getWebPath().replace("\\", "/"));
@@ -5212,7 +5244,6 @@ public class Publisher implements URIResolver, SectionNumberer {
 
   private FHIRPathEngine fpe;
 
-  private ContextUtilities cu;
   private SDUsageMapper sdm;
 
   private void processExample(Example e, ResourceDefn resn, StructureDefinition profile, Profile pack, ImplementationGuideDefn ig) throws Exception {
@@ -5266,7 +5297,7 @@ public class Publisher implements URIResolver, SectionNumberer {
             wantSave = updateVersion(((CapabilityStatement) res).getText().getDiv());
         }
         if (!res.hasText() || !res.getText().hasDiv()) {
-          new RendererFactory().factory(res, lrc.copy(false).setRules(GenerationRules.VALID_RESOURCE)).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), res));
+          new RendererFactory().factory(res, lrc.copy(false).setRules(GenerationRules.VALID_RESOURCE)).renderResource(ResourceWrapper.forResource(lrc.getWorker(), res));
         }
         if (wantSave) {
           if (VersionUtilities.isR4BVer(page.getVersion().toCode())) {
@@ -5294,7 +5325,7 @@ public class Publisher implements URIResolver, SectionNumberer {
               String s = null;
               if (!page.getDefinitions().getBaseResources().containsKey(ert) && !ert.equals("Binary") && !ert.equals("Parameters") && !ert.equals("Bundle")) {
                 ResourceRenderer r = new RendererFactory().factory(ers.fhirType(), lrc);
-                ResourceWrapper rw =ResourceWrapper.forResource(lrc.getContextUtilities(), ers);
+                ResourceWrapper rw =ResourceWrapper.forResource(lrc.getWorker(), ers);
                 XhtmlNode div = rw.getNarrative();
                 if (div == null || div.isEmpty()) {
                   wantSave = true;
@@ -5323,10 +5354,10 @@ public class Publisher implements URIResolver, SectionNumberer {
         } else {
           if (!page.getDefinitions().getBaseResources().containsKey(rt) && !rt.equals("Binary") && !rt.equals("Parameters")) {
 
-            ResourceRenderer r = new RendererFactory().factory(ResourceWrapper.forResource(lrc.getContextUtilities(), e.getElement()), lrc);
+            ResourceRenderer r = new RendererFactory().factory(ResourceWrapper.forResource(lrc.getWorker(), e.getElement()), lrc);
 
             ElementModelUtilities.setHl7WG(e.getElement(), resn.getWg().getCode());
-            ResourceWrapper rw = ResourceWrapper.forResource(lrc.getContextUtilities(), e.getElement());
+            ResourceWrapper rw = ResourceWrapper.forResource(lrc.getWorker(), e.getElement());
             XhtmlNode div = rw.getNarrative();
             if (div == null || div.isEmpty()) {
               narrative = new XhtmlComposer(true).compose(r.buildNarrative(rw));
@@ -5694,7 +5725,7 @@ public class Publisher implements URIResolver, SectionNumberer {
 
     ResourceUtilities.meta(resource).setLastUpdated(page.getGenDate().getTime());
     if (!resource.hasText() || !resource.getText().hasDiv()) {
-      new RendererFactory().factory(resource, page.getRc().copy(false)).renderResource(ResourceWrapper.forResource(page.getRc().getContextUtilities(), resource));
+      new RendererFactory().factory(resource, page.getRc().copy(false)).renderResource(ResourceWrapper.forResource(page.getRc().getWorker(), resource));
     }
     if (resource.getText() == null || resource.getText().getDiv() == null)
       throw new Exception("Example Resource " + resource.getId() + " does not have any narrative");
@@ -5717,7 +5748,7 @@ public class Publisher implements URIResolver, SectionNumberer {
       throw new Exception("Attempt to add duplicate value set " + vs.getId()+" ("+vs.getName()+")");
     }
     if (!vs.hasText() || !vs.getText().hasDiv()) {
-      new RendererFactory().factory(vs, page.getRc().copy(false)).renderResource(ResourceWrapper.forResource(page.getRc().getContextUtilities(), vs));
+      new RendererFactory().factory(vs, page.getRc().copy(false)).renderResource(ResourceWrapper.forResource(page.getRc().getWorker(), vs));
     }
     if (!vs.hasText() || vs.getText().getDiv() == null)
       throw new Exception("Example Value Set " + vs.getId() + " does not have any narrative");
@@ -5734,7 +5765,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     if (ResourceUtilities.getById(dest, "ValueSet", cm.getId()) != null)
       throw new Exception("Attempt to add duplicate Concept Map " + cm.getId());
     if (!cm.hasText() || !cm.getText().hasDiv()) {
-      new RendererFactory().factory(cm, page.getRc().copy(false)).renderResource(ResourceWrapper.forResource(page.getRc().getContextUtilities(), cm));
+      new RendererFactory().factory(cm, page.getRc().copy(false)).renderResource(ResourceWrapper.forResource(page.getRc().getWorker(), cm));
     }
     if (cm.getText() == null || cm.getText().getDiv() == null)
       throw new Exception("Example Concept Map " + cm.getId() + " does not have any narrative");
@@ -5751,7 +5782,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     if (ResourceUtilities.getById(dest, "CompartmentDefinition", cd.getId()) != null)
       throw new Exception("Attempt to add duplicate Compartment Definition " + cd.getId());
     if (!cd.hasText() || !cd.getText().hasDiv()) {
-      new RendererFactory().factory(cd, page.getRc().copy(false)).renderResource(ResourceWrapper.forResource(page.getRc().getContextUtilities(), cd));
+      new RendererFactory().factory(cd, page.getRc().copy(false)).renderResource(ResourceWrapper.forResource(page.getRc().getWorker(), cd));
     }
     if (cd.getText() == null || cd.getText().getDiv() == null)
       throw new Exception("Example Compartment Definition " + cd.getId() + " does not have any narrative");
@@ -5768,7 +5799,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     if (ResourceUtilities.getById(dest, "ValueSet", cs.getId()) != null)
       throw new Exception("Attempt to add duplicate Conformance " + cs.getId());
     if (!cs.hasText() || !cs.getText().hasDiv()) {
-      new RendererFactory().factory(cs, page.getRc().copy(false)).renderResource(ResourceWrapper.forResource(page.getRc().getContextUtilities(),cs));
+      new RendererFactory().factory(cs, page.getRc().copy(false)).renderResource(ResourceWrapper.forResource(page.getRc().getWorker(),cs));
     }
     if (!cs.hasText() || cs.getText().getDiv() == null)
       System.out.println("WARNING: Example CapabilityStatement " + cs.getId() + " does not have any narrative");
@@ -5915,7 +5946,7 @@ public class Publisher implements URIResolver, SectionNumberer {
 
     page.getHTMLChecker().registerFile(prefix +title + ".html", "StructureDefinition " + profile.getResource().getName(), HTMLLinkChecker.XHTML_TYPE, false);
     FileUtilities.stringToFile(src, page.getFolders().dstDir + prefix +title + ".html");
-    new ProfileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).generateSchematrons(new FileOutputStream(page.getFolders().dstDir + prefix +title + ".sch"), profile.getResource());
+    KindlingUtilities.profileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).generateSchematrons(new FileOutputStream(page.getFolders().dstDir + prefix +title + ".sch"), profile.getResource());
 
     if (pack.getExamples().size() > 0) {
       src = FileUtilities.fileToString(page.getFolders().templateDir + "template-profile-examples.html");
@@ -6292,7 +6323,7 @@ public class Publisher implements URIResolver, SectionNumberer {
 //    StructureDefinition base = page.getProfiles().get(p.getBaseDefinition());
 //    if (base == null)
 //      throw new Exception("Unable to find base profile for "+d.getId()+": "+p.getBaseDefinition()+" from "+page.getProfiles().keySet());
-//    new ProfileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).generateSnapshot(base, p, p.getBaseDefinition(), p.getId());
+//    KindlingUtilities.profileUtilities(page.getWorkerContext(), page.getValidationErrors(), page).generateSnapshot(base, p, p.getBaseDefinition(), p.getId());
 //    ConstraintStructure pd = new ConstraintStructure(p, page.getDefinitions().getUsageIG("hspc", "special HSPC generation"), null, "0", true); // todo
 //    pd.setId(p.getId());
 //    pd.setTitle(p.getName());
@@ -6585,7 +6616,24 @@ public class Publisher implements URIResolver, SectionNumberer {
   }
 
   private void validationProcess() throws Exception {
-    
+
+    // every definition is loaded, and has its snapshot: from here on the context is only read, so it's sealed. That
+    // freezes everything in it, and anything that still tries to change a definition finds out at once
+    // the logical models (Event, Request, FiveWs...) are validated with everything else. Their definitions aren't
+    // in the context otherwise, and the validator only takes a type to be one of this specification's types if its
+    // definition is in the context as content of the core package (and it needs the definition to check the
+    // invariants in it)
+    for (ImplementationGuideDefn ig : page.getDefinitions().getSortedIgs()) {
+      for (LogicalModel lm : ig.getLogicalModels()) {
+        if (lm.getDefinition() != null && page.getWorkerContext().fetchResource(StructureDefinition.class, lm.getDefinition().getUrl()) == null) {
+          page.getWorkerContext().cacheResourceFromPackage(lm.getDefinition(), page.packageInfo());
+        }
+      }
+    }
+    page.log(" ...Seal the context", LogMessageType.Process);
+    page.getWorkerContext().seal();
+    ei.seal(); // the validator, now that its context is sealed
+
     if (!page.isPostPR() && validationMode != ValidationMode.NONE) {
       page.log("Validating Examples", LogMessageType.Process);
       Map<String, ValidationInformation> filesToValidate = new HashMap<>();      
@@ -6647,8 +6695,7 @@ public class Publisher implements URIResolver, SectionNumberer {
         String prefix = (ig == null || ig.isCore()) ? "" : ig.getCode()+File.separator;
         for (Example ex : ig.getExamples()) {
           String n = ex.getTitle();
-          ei.validate(prefix+n, ex.getResourceName(), ex.getErrors());
-          filesToValidate.put(prefix+n, new ValidationInformation(ex.getResourceName()));
+          filesToValidate.put(prefix+n, new ValidationInformation(ex.getResourceName(), ex));
         }
         for (Profile pck : ig.getProfiles()) {
           for (Example en : pck.getExamples()) {
@@ -6671,33 +6718,46 @@ public class Publisher implements URIResolver, SectionNumberer {
           if (f.getName().endsWith(".profile.json")) {
             filesToValidate.put(FileUtilities.changeFileExt(f.getName(), ""), new ValidationInformation("StructureDefinition"));            
           }          
+          // the other definitions the build generates. Some of these names are examples too, which are already in the list (with their Example)
+          if (f.getName().endsWith(".json") && !f.getName().endsWith(".canonical.json") && !f.getName().endsWith("-questionnaire.json")) {
+            String generated = null;
+            if (f.getName().startsWith("operation-")) {
+              generated = "OperationDefinition";
+            } else if (f.getName().startsWith("cm-")) {
+              generated = "ConceptMap"; // the concept maps generated from the mappings in the code systems (conceptmap-* are the examples)
+            } else if (f.getName().startsWith("compartmentdefinition-")) {
+              generated = "CompartmentDefinition";
+            } else if (f.getName().startsWith("capabilitystatement-")) {
+              generated = "CapabilityStatement";
+            }
+            if (generated != null) {
+              filesToValidate.putIfAbsent(FileUtilities.changeFileExt(f.getName(), ""), new ValidationInformation(generated));
+            }
+          }
+        }
+        // the logical models: their StructureDefinitions are not *.profile.json
+        for (ImplementationGuideDefn ig : page.getDefinitions().getSortedIgs()) {
+          for (LogicalModel lm : ig.getLogicalModels()) {
+            if (lm.getDefinition() != null) {
+              String n = ig.getPrefix() != null && ig.getPrefix().length() > 0 ? Utilities.path(ig.getPrefix(), lm.getId()) : lm.getId();
+              filesToValidate.putIfAbsent(n, new ValidationInformation("StructureDefinition"));
+            }
+          }
         }
         filesToValidate.put("search-parameters", new ValidationInformation("Bundle"));            
       }
 
-      page.log("Validating "+filesToValidate.size()+" files", LogMessageType.Process);
-      
+      final List<String> names = new ArrayList<>();
       for (String n : Utilities.sortedCaseInsensitive(filesToValidate.keySet())) {
         if (new File(Utilities.path(page.getFolders().rootDir, "publish", n + ".json")).exists()) {
-          ValidationInformation vi = filesToValidate.get(n);
-          if (vi.getExample() == null) {
-            ei.validate(n, vi.getResourceName());
-          } else if (vi.getProfile() == null) {
-            ei.validate(n, vi.getResourceName(), vi.getExample().getErrors());
-            for (ValidationMessage vm : ei.getErrors()) {
-              vi.getExample().getErrors().add(vm);
-            }
-          } else {
-            ei.validate(n, vi.getResourceName(), vi.getProfile(), vi.getExample().getErrors());
-            for (ValidationMessage vm : ei.getErrors()) {
-              vi.getExample().getErrors().add(vm);
-            }
-          }
+          names.add(n);
         } else {
           System.out.println("Ignoring File "+n+" because it doesn't exist");
         }
       }
-            
+      page.log("Validating "+names.size()+" files"+(threads > 1 ? " ("+threads+" threads)" : ""), LogMessageType.Process);
+      validateFiles(names, filesToValidate);
+
       ei.summarise();
 
       if (buildFlags.get("all") && isGenerate)
@@ -6705,6 +6765,76 @@ public class Publisher implements URIResolver, SectionNumberer {
       if (buildFlags.get("all"))
         miscValidation();
     }    
+  }
+
+  /**
+   * Validates the files, on the number of threads the user asked for (-threads). Each thread takes the next
+   * file off the list until there are none left. The threads share the validator, the (sealed) context and the
+   * build's validation session (which is thread safe), and each validation has its own frame. Sharing the session
+   * means that what it remembers is the same whatever the number of threads: a reference is fetched once, and a
+   * status warning is given once in the build.
+   *
+   * Each file is logged as it finishes, so with more than one thread the order of the log varies. The errors
+   * are recorded once all the threads are done, in the order of the list, so what the build reports doesn't
+   * depend on the number of threads
+   */
+  private void validateFiles(final List<String> names, final Map<String, ValidationInformation> filesToValidate) throws Exception {
+    ei.prepareSearchParameters();
+    final ExampleInspector.ExampleOutcome[] outcomes = new ExampleInspector.ExampleOutcome[names.size()];
+    final AtomicInteger next = new AtomicInteger();
+    final List<Throwable> failures = Collections.synchronizedList(new ArrayList<Throwable>());
+
+    final ValidatorSession session = ei.getSession(); // the one the build already has, for every thread
+    if (threads == 1) {
+      // on this thread
+      validateFilesWorker(names, filesToValidate, outcomes, next, failures, session);
+    } else {
+      List<Thread> workers = new ArrayList<>();
+      for (int i = 0; i < threads; i++) {
+        Thread worker = new Thread(new Runnable() {
+          @Override
+          public void run() {
+            validateFilesWorker(names, filesToValidate, outcomes, next, failures, session);
+          }
+        }, "validation-"+(i+1));
+        workers.add(worker);
+        worker.start();
+      }
+      for (Thread worker : workers) {
+        worker.join();
+      }
+    }
+
+    for (int i = 0; i < outcomes.length; i++) {
+      if (outcomes[i] != null) {
+        ei.record(outcomes[i]);
+        ValidationInformation vi = filesToValidate.get(names.get(i));
+        if (vi.getExample() != null) {
+          vi.getExample().getErrors().addAll(outcomes[i].getMessages());
+        }
+      }
+    }
+    if (!failures.isEmpty()) {
+      throw new Exception("Validation failed with an unexpected error: "+failures.get(0).toString(), failures.get(0));
+    }
+  }
+
+  // anything that gets out of validating a file stops this thread. The others carry on, and the build fails when they're done
+  private void validateFilesWorker(List<String> names, Map<String, ValidationInformation> filesToValidate, ExampleInspector.ExampleOutcome[] outcomes,
+      AtomicInteger next, List<Throwable> failures, ValidatorSession session) {
+    try {
+      int i = next.getAndIncrement();
+      while (i < names.size()) {
+        String n = names.get(i);
+        ValidationInformation vi = filesToValidate.get(n);
+        outcomes[i] = ei.validateExample(session, n, vi.getResourceName(), vi.getProfile(), vi.getExample() == null ? null : vi.getExample().getErrors());
+        ei.report(outcomes[i]);
+        i = next.getAndIncrement();
+      }
+    } catch (Throwable t) {
+      t.printStackTrace();
+      failures.add(t);
+    }
   }
 
   private void miscValidation() throws Exception {
@@ -6916,7 +7046,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     if (!vs.hasText() || (vs.getText().getDiv().allChildrenAreText()
         && (Utilities.noString(vs.getText().getDiv().allText()) || !vs.getText().getDiv().allText().matches(".*\\w.*")))) {
       RenderingContext lrc = page.getRc().copy(false).setLocalPrefix(ig != null ? "../" : "");
-      new RendererFactory().factory(vs, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), vs));
+      new RendererFactory().factory(vs, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), vs));
     }
     page.getVsValidator().validate(page.getValidationErrors(), n, vs, true, false);
 
@@ -6978,7 +7108,7 @@ public class Publisher implements URIResolver, SectionNumberer {
     if (cs.getText().getDiv().allChildrenAreText()
         && (Utilities.noString(cs.getText().getDiv().allText()) || !cs.getText().getDiv().allText().matches(".*\\w.*"))) {
       RenderingContext lrc = page.getRc().copy(false).setLocalPrefix(ig != null ? "../" : "");
-      new RendererFactory().factory(cs, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), cs));
+      new RendererFactory().factory(cs, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), cs));
     }
     page.getVsValidator().validate(page.getValidationErrors(), n, cs, true, false);
 
@@ -7091,8 +7221,30 @@ private String csCounter() {
   
   private void generateConceptMap(ConceptMap cm) throws Exception {
     String filename = cm.getWebPath();
+    // HL7 publishes these, so they state the owning committee, and have a description (ShareableConceptMap). The maps
+    // that are generated from the v2 and v3 mappings of a code list have neither: they get the committee of the value
+    // set they map from
+    String sourceScope = cm.hasSourceScope() ? cm.getSourceScope().primitiveValue() : null;
+    String targetScope = cm.hasTargetScope() ? cm.getTargetScope().primitiveValue() : null;
+    if (!cm.hasExtension(ExtensionDefinitions.EXT_WORKGROUP)) {
+      ValueSet source = sourceScope == null ? null : page.getWorkerContext().fetchResource(ValueSet.class, sourceScope);
+      String wgCode = source == null ? null : ExtensionUtilities.readStringExtension(source, ExtensionDefinitions.EXT_WORKGROUP);
+      cm.addExtension().setUrl(ExtensionDefinitions.EXT_WORKGROUP).setValue(new CodeType(wgCode == null ? "vocab" : wgCode));
+    }
+    if (!cm.hasDescription() && sourceScope != null && targetScope != null) {
+      cm.setDescription("A mapping from the codes in "+sourceScope+" to the codes in "+targetScope);
+    } else if (!cm.hasDescription() && sourceScope != null) {
+      // no target scope: the map goes to more than one code system, so the description names those instead
+      List<String> targets = new ArrayList<>();
+      for (ConceptMapGroupComponent grp : cm.getGroupList()) {
+        if (grp.hasTarget() && !targets.contains(grp.getTarget())) {
+          targets.add(grp.getTarget());
+        }
+      }
+      cm.setDescription("A mapping from the codes in "+sourceScope+(targets.isEmpty() ? "" : " to codes in "+String.join(" and ", targets)));
+    }
     RenderingContext lrc = page.getRc().copy(false).setLocalPrefix("");
-    new RendererFactory().factory(cm, lrc).renderResource(ResourceWrapper.forResource(lrc.getContextUtilities(), cm));
+    new RendererFactory().factory(cm, lrc).renderResource(ResourceWrapper.forResource(lrc.getWorker(), cm));
 
     String n = FileUtilities.changeFileExt(filename, "");
     fixCanonicalResource(cm, n);
@@ -7182,6 +7334,7 @@ private String csCounter() {
             ",\n isCIBuild=" + page.isCIBuild() +
             ",\n isPostPR=" + page.isPostPR() +
             ",\n validateId='" + validateId + '\'' +
+            ",\n threads=" + threads +
             ",\n ped=" + ped +
             ",\n examplesProcessed=" + examplesProcessed +
             ",\n validationMode=" + validationMode +

@@ -150,10 +150,10 @@ public class LogicalModelProcessor extends BuildToolScriptedPageProcessor implem
   }
 
   private String genLogicalModelTable(StructureDefinition sd, String prefix) throws Exception {
-    ProfileUtilities pu = new ProfileUtilities(page.getWorkerContext(), null, this);
+    ProfileUtilities pu = KindlingUtilities.profileUtilities(page.getWorkerContext(), null, this);
     StructureDefinitionRenderer sdr = new StructureDefinitionRenderer(rc);
     XhtmlNode x = sdr.generateTable(new RenderingStatus(), sd.getId()+"-definitions.html", sd, sd.hasSnapshot() ? false : true, page.getFolders().dstDir, false, sd.getId(), true, prefix, prefix, true, false, null, false, rc, "",
-        ResourceWrapper.forResource(rc.getContextUtilities(), sd), "lm");
+        ResourceWrapper.forResource(rc.getWorker(), sd), "lm");
     return new XhtmlComposer(XhtmlComposer.HTML).compose(x);
   }
 

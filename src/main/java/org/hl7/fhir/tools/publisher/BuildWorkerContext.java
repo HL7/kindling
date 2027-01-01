@@ -38,7 +38,7 @@ import org.hl7.fhir.services.terminology.ValidationResult;
 import org.hl7.fhir.services.validation.IResourceValidator;
 import org.hl7.fhir.standalone.context.BaseWorkerContext;
 import org.hl7.fhir.standalone.context.CanonicalResourceManager;
-import org.hl7.fhir.services.utilities.HTMLClientLogger;
+import org.hl7.fhir.utilities.HTMLClientLogger;
 import org.hl7.fhir.services.context.IWorkerContext;
 import org.hl7.fhir.model.core.CodeSystem.ConceptDefinitionComponent;
 import org.hl7.fhir.model.core.CodeSystem.ConceptDefinitionDesignationComponent;
@@ -117,6 +117,10 @@ public class BuildWorkerContext extends BaseWorkerContext implements IWorkerCont
     this.txLog = new HTMLClientLogger(null);
     setExpansionParameters(buildExpansionProfile());
     setWarnAboutMissingMessages(false);
+    // the build makes the snapshots itself, when it's ready to (see generateSnapshot()), with its own settings. So the
+    // context doesn't: not when a definition is fetched (the differential might not be finished yet), and not when the
+    // context is sealed (every definition has its snapshot by then)
+    setSnapshotGenerator(null);
   }
 
   private Parameters buildExpansionProfile() {
@@ -653,7 +657,7 @@ public class BuildWorkerContext extends BaseWorkerContext implements IWorkerCont
         throw new DefinitionException("Profile "+p.getName()+" ("+p.getUrl()+") base "+p.getBaseDefinition()+" could not be resolved");
       List<ValidationMessage> msgs = new ArrayList<ValidationMessage>();
       List<String> errors = new ArrayList<String>();
-      ProfileUtilities pu = new ProfileUtilities(this, msgs, this);
+      ProfileUtilities pu = KindlingUtilities.profileUtilities(this, msgs, this);
       pu.setThrowException(false);
       pu.sortDifferential(sd, p, p.getUrl(), errors, true);
       for (String err : errors)
@@ -764,7 +768,7 @@ public class BuildWorkerContext extends BaseWorkerContext implements IWorkerCont
       }
     }
     for (String s : pi.list("other")) {
-      binaries.put(s, new BytesFromPackageProvider(pi, s));
+      addBinary(s, new BytesFromPackageProvider(pi, s));
     }
     if (version == null) {
       version = pi.version();
@@ -820,11 +824,6 @@ public class BuildWorkerContext extends BaseWorkerContext implements IWorkerCont
   @Override
   public String getSpecUrl() {
     return "";
-  }
-
-  @Override
-  public <T extends Resource> T fetchResourceRaw(Class<T> class_, String uri, VersionResolutionRules rules) {
-    return fetchResource(class_, uri);
   }
 
   @Override

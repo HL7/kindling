@@ -94,6 +94,7 @@ import org.hl7.fhir.model.core.*;
 import org.hl7.fhir.model.utilities.ValueSetUtilities;
 import org.hl7.fhir.model.utilities.formats.FormatUtilities;
 import org.hl7.fhir.services.conformance.profile.ProfileUtilities;
+import org.hl7.fhir.tools.publisher.KindlingUtilities;
 import org.hl7.fhir.model.extensions.ExtensionUtilities;
 import org.hl7.fhir.model.core.formats.XmlParser;
 import org.hl7.fhir.model.core.Bundle.BundleEntryComponent;
@@ -1071,7 +1072,7 @@ public class SourceParser {
         ap.putMetadata("workgroup", wg.getCode());
       }
       ap.setTitle(sd.getTitle());
-      new ProfileUtilities(page.getWorkerContext(), null, null).setIds(sd, false);
+      KindlingUtilities.profileUtilities(page.getWorkerContext(), null, null).setIds(sd, false);
       ap.getProfiles().add(new ConstraintStructure(sd, definitions.getUsageIG(ap.getCategory(), "Parsing "+ap.getSource()), wg == null ? wg(sd) : wg, fmm(sd), sd.getExperimental()));
     } else if (ap.getSource() != null) {
       parseConformanceDocument(ap, ap.getId(), new CSFile(ap.getSource()), ap.getCategory(), wg);

@@ -2302,7 +2302,7 @@ public class OldSpreadsheetParser {
       row++;
     }
     ProfileGenerator gen = new ProfileGenerator(definitions, null, pkp, null, version, null, fpUsages, null, null, rc);
-    ProfileUtilities utils = new ProfileUtilities(this.context, issues, pkp);
+    ProfileUtilities utils = KindlingUtilities.profileUtilities(this.context, issues, pkp);
     gen.convertElements(exe, ex, null);
     ex.getDifferential().getElementFirstRep().getTypeList().clear();
     utils.setIds(ex, false);

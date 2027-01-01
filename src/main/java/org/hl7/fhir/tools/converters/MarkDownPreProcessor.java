@@ -5,6 +5,7 @@ import java.util.List;
 import org.apache.jena.base.Sys;
 import org.hl7.fhir.definitions.model.Definitions;
 import org.hl7.fhir.services.conformance.profile.ProfileUtilities;
+import org.hl7.fhir.tools.publisher.KindlingUtilities;
 import org.hl7.fhir.model.core.*;
 import org.hl7.fhir.model.core.CodeSystem.ConceptDefinitionComponent;
 import org.hl7.fhir.model.core.ValueSet.ValueSetExpansionContainsComponent;
@@ -92,7 +93,7 @@ public class MarkDownPreProcessor {
         }
         if (Utilities.noString(url)) {
           String[] paths = parts[0].split("\\.");
-          StructureDefinition p = new ProfileUtilities(workerContext, null, null).getProfile(null, new UriType(paths[0]));
+          StructureDefinition p = KindlingUtilities.profileUtilities(workerContext, null, null).getProfile(null, new UriType(paths[0]));
           if (p != null) {
             String suffix = (paths.length > 1) ? "-definitions.html#"+parts[0] : ".html";
             if (p.getUserData("filename") == null)

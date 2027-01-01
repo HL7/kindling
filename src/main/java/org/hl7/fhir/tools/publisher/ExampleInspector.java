@@ -1,5 +1,8 @@
 package org.hl7.fhir.tools.publisher;
 
+import org.hl7.fhir.services.validation.IResourceValidator;
+import org.hl7.fhir.validation.ValidatorSession;
+import org.hl7.fhir.validation.ValidationFrame;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
@@ -46,7 +49,6 @@ import org.hl7.fhir.model.core.*;
 import org.hl7.fhir.model.core.Enumerations.FHIRVersion;
 import org.hl7.fhir.rdf.ModelComparer;
 import org.hl7.fhir.services.validation.IMessagingServices;
-import org.hl7.fhir.services.validation.IResourceValidator;
 import org.hl7.fhir.services.validation.IValidationPolicyAdvisor;
 import org.hl7.fhir.services.validation.IValidatorResourceFetcher;
 import org.hl7.fhir.services.validation.constants.*;
@@ -135,13 +137,13 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
 
     @Override
     public boolean conformsToProfile(FHIRPathEngine engine, Object appContext, Base item, String url) throws FHIRException {
-      IResourceValidator val = context.newValidator();
+      InstanceValidator val = new InstanceValidator(context, null, null);
       List<ValidationMessage> valerrors = new ArrayList<ValidationMessage>();
       if (item instanceof org.hl7.fhir.model.core.Resource) {
-        val.validate(appContext, valerrors, (org.hl7.fhir.model.core.Resource) item, url);
+        val.validate(new ValidationFrame(new ValidatorSession(), appContext, valerrors), (org.hl7.fhir.model.core.Resource) item, url);
         boolean ok = true;
         for (ValidationMessage v : valerrors)
-          ok = ok && v.getLevel().isError();
+          ok = ok && !v.getLevel().isError();
         return ok;
       }
       throw new NotImplementedException("Not done yet (IGPublisherHostServices.conformsToProfile), when item is element");
@@ -185,8 +187,20 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
     hostServices = new ExampleHostServices();
   }
 
+  private java.util.function.Predicate<ValidationMessage> suppressedErrors;
+
+  /**
+   * the test for an error that the build has been told not to report (suppressed-errors.txt). An error that
+   * passes it is still listed with the others, but it isn't counted, so it doesn't fail the build
+   */
+  public void setSuppressedErrors(java.util.function.Predicate<ValidationMessage> suppressedErrors) {
+    this.suppressedErrors = suppressedErrors;
+  }
+
   private XmlValidator xml;
   private InstanceValidator validator;
+  private ValidatorSettings validatorSettings; // what every example is validated with
+  private ValidatorSession validatorSession; // for the whole build
   private int errorCount = 0;
   private int warningCount = 0;
   private int informationCount = 0;
@@ -196,17 +210,31 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
 
   private FHIRVersion version;
   
+  /**
+   * Call this once the context has been sealed, and before the examples are validated: nothing changes the
+   * validator's services after this, on however many threads they are validated. (The validator can't be sealed
+   * before its context is)
+   */
+  public void seal() {
+    if (validator != null) {
+      validator.seal();
+    }
+  }
+
   public void prepare() throws Exception {
-    validator = new InstanceValidator(context, hostServices, null, null, new ValidatorSettings());
-    validator.setSuppressLoincSnomedMessages(true);
-    validator.setResourceIdRule(IdStatus.REQUIRED);
-    validator.setBestPracticeWarningLevel(BestPracticeWarningLevel.Warning);
-    validator.getExtensionDomains().add("http://hl7.org/fhir/us");
+    validator = new InstanceValidator(context, hostServices, null);
+    validatorSettings = new ValidatorSettings();
+    validatorSession = new ValidatorSession(validatorSettings);
+    validatorSettings.setSuppressLoincSnomedMessages(true);
+    validatorSettings.setResourceIdRule(IdStatus.REQUIRED);
+    validatorSettings.setBpWarnings(BestPracticeWarningLevel.Warning);
+    validatorSettings.getExtensionDomains().add("http://hl7.org/fhir/us");
     validator.setFetcher(this);
-    validator.setAllowExamples(true);
-    validator.getSettings().setDebug(false);
-    validator.setForPublication(true);
+    validatorSettings.setAllowExamplesInReferences(true);
+    validatorSettings.setDebug(false);
+    validatorSettings.setForPublication(true);
     validator.setPolicyAdvisor(new BasePolicyAdvisorForFullValidation(ReferenceValidationPolicy.CHECK_TYPE_IF_EXISTS, new HashSet<>()));
+    // that's all of its services. It's sealed once the context is (see seal())
     
     fpe = new FHIRPathEngine(context);
     fpe.setHostServices(this);
@@ -288,35 +316,53 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
 //  static final String W3C_XML_SCHEMA = "http://www.w3.org/2001/XMLSchema";
 //  static final String JAXP_SCHEMA_SOURCE = "http://java.sun.com/xml/jaxp/properties/schemaSource";
 
-  public void validate(String n, String rt, StructureDefinition profile) {
-    validate(n, rt, profile, null);
+  /**
+   * What validating one example produced. A thread validating examples makes one of these per example,
+   * and nothing else in the inspector is touched until record() is called with it
+   */
+  public static class ExampleOutcome {
+    private final String name;
+    // what the validator said
+    private final List<ValidationMessage> messages = new ArrayList<ValidationMessage>();
+    // the messages, and the errors from loading the example, that are errors: these go in the build's validation errors
+    private final List<ValidationMessage> errors = new ArrayList<ValidationMessage>();
+    private int errorCount;
+    private int warningCount;
+    private int informationCount;
+    // the time the validation calls took (ns): overall, and the terminology part of it
+    private long valOverall;
+    private long valTx;
+    private long elapsed;
+    private long size;
+
+    private ExampleOutcome(String name) {
+      this.name = name;
+    }
+
+    public String getName() {
+      return name;
+    }
+
+    /** the messages from the validator (not the load errors) */
+    public List<ValidationMessage> getMessages() {
+      return messages;
+    }
   }
 
-  public void validate(String n, String rt, StructureDefinition profile, List<ValidationMessage> loadErrors) {
-    if (VALIDATE_BY_PROFILE)
-      doValidate(n, rt, profile, loadErrors);
-  }
-  
-  public void validate(String n, String rt) {
-    doValidate(n, rt, null, null);    
-  }
-
-  public void validate(String n, String rt, List<ValidationMessage> loadErrors) {
-    doValidate(n, rt, null, loadErrors);    
-  }
-  
-  public void doValidate(String n, String rt, StructureDefinition profile) {
-    doValidate(n, rt, profile, null);
-  }
-
-  public void doValidate(String n, String rt, StructureDefinition profile, List<ValidationMessage> loadErrors) {
-    errorsInt.clear();
-    System.out.print(" validate: " + Utilities.padRight(n, ' ', 50));
-
+  /**
+   * Validates one example. Safe to call from several threads at once, with the same session (it's thread safe)
+   * or different ones. Don't change the validator settings while this may be running. Follow with report() (any
+   * thread) and record() (the main thread, once the threads are done)
+   *
+   * @param session the session to validate in: the build's (getSession())
+   * @param profile if not null, the example is validated against this as well
+   * @param loadErrors errors from parsing the example source, if any. Can be null
+   */
+  public ExampleOutcome validateExample(ValidatorSession session, String n, String rt, StructureDefinition profile, List<ValidationMessage> loadErrors) {
+    ExampleOutcome outcome = new ExampleOutcome(n);
     long t = System.currentTimeMillis();
-    validator.resetTimes();
     try {
-      Element e = validateLogical(Utilities.path(rootDir, n+".xml"), profile, FhirFormat.XML);
+      Element e = validateLogical(session, outcome, Utilities.path(rootDir, n+".xml"), VALIDATE_BY_PROFILE ? profile : null, FhirFormat.XML);
 
 //      validateLogical(Utilities.path(rootDir, n+".json"), profile, FhirFormat.JSON);
 //      validateJson(Utilities.path(rootDir, n+".json"), profile == null ? null : profile.getId());
@@ -329,37 +375,67 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
       checkSearchParameters(e, e);
     } catch (Exception e) {
       e.printStackTrace();
-      errorsInt.add(new ValidationMessage(Source.InstanceValidator, IssueType.STRUCTURE, -1, -1, n, e.getMessage(), IssueSeverity.ERROR));
+      outcome.messages.add(new ValidationMessage(Source.InstanceValidator, IssueType.STRUCTURE, -1, -1, n, e.getMessage(), IssueSeverity.ERROR));
     }
 
-    long size = fileSize(n);
-    t =  System.currentTimeMillis() - t;
-    logger.log(": "+
-      Utilities.padLeft(Long.toString(t)+"ms ", ' ', 8)+
-      Utilities.padLeft(Utilities.describeSize(size), ' ', 7)+" (" +
-      validator.reportTimesShort()+")", LogMessageType.Process);
+    outcome.size = fileSize(n);
+    outcome.elapsed = System.currentTimeMillis() - t;
     // errors from parsing the example source (unrecognised elements/attributes, silently dropped from
     // the tree at load) are recorded on the Example, not here. Fold them in so they are reported,
     // counted, and picked up by summarise() like any other validation error.
-    List<ValidationMessage> messages = new ArrayList<ValidationMessage>(errorsInt);
+    List<ValidationMessage> messages = new ArrayList<ValidationMessage>(outcome.messages);
     if (loadErrors != null) {
       messages.addAll(loadErrors);
     }
     for (ValidationMessage m : messages) {
       if (!m.getLevel().equals(IssueSeverity.INFORMATION) && !m.getLevel().equals(IssueSeverity.WARNING)) {
         m.setMessage(n+":: "+m.getLocation()+": "+m.getMessage());
-        errorsExt.add(m);
-        logger.log(m.getMessage()+" ["+m.getMessageId()+"]", LogMessageType.Error);
+        outcome.errors.add(m);
       }
       if (m.getLevel() == IssueSeverity.WARNING)
-        warningCount++;
+        outcome.warningCount++;
       else if (m.getLevel() == IssueSeverity.INFORMATION)
-        informationCount++;
-      else
-        errorCount++;
+        outcome.informationCount++;
+      else if (suppressedErrors == null || !suppressedErrors.test(m))
+        outcome.errorCount++;
+    }
+    return outcome;
+  }
+
+  /**
+   * Writes the log lines for an example: its line, then its errors, as one block. Any thread
+   */
+  public void report(ExampleOutcome outcome) {
+    synchronized (logLock) {
+      System.out.print(" validate: " + Utilities.padRight(outcome.name, ' ', 50));
+      logger.log(": "+
+        Utilities.padLeft(Long.toString(outcome.elapsed)+"ms ", ' ', 8)+
+        Utilities.padLeft(Utilities.describeSize(outcome.size), ' ', 7)+" (" +
+        String.format("%d:%d:%d", outcome.valOverall / 1000000, outcome.valTx / 1000000, (outcome.valOverall - outcome.valTx) / 1000000)+")", LogMessageType.Process);
+      for (ValidationMessage m : outcome.errors) {
+        logger.log(m.getMessage()+" ["+m.getMessageId()+"]", LogMessageType.Error);
+      }
     }
   }
- 
+
+  /**
+   * Adds an example's errors to the build's validation errors, and its counts to the totals. Not thread safe:
+   * the main thread calls this, in the order the errors are to be listed in
+   */
+  public void record(ExampleOutcome outcome) {
+    errorsExt.addAll(outcome.errors);
+    errorCount += outcome.errorCount;
+    warningCount += outcome.warningCount;
+    informationCount += outcome.informationCount;
+  }
+
+  /** the session the inspector made for the build. Every validation of the build uses it, on whatever thread */
+  public ValidatorSession getSession() {
+    return validatorSession;
+  }
+
+  private final Object logLock = new Object();
+
   private long fileSize(String n) {
     try {
       return new File(Utilities.path(rootDir, n+".xml")).length();
@@ -368,16 +444,45 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
     }
   }
 
-  private Element validateLogical(String f, StructureDefinition profile, FhirFormat fmt) throws Exception {
+  private Element validateLogical(ValidatorSession session, ExampleOutcome outcome, String f, StructureDefinition profile, FhirFormat fmt) throws Exception {
     Element e = Manager.parseSingle(context, new CSFileInputStream(f), fmt);
+    // only ever sets coveredByExample to true on the definitions, which are read once validation is over
     new DefinitionsUsageTracker(definitions).updateUsage(e);
-    validator.validate(null, errorsInt, null, e);
+    ValidationFrame frame = new ValidationFrame(session, outcome.messages);
+    validator.validate(frame, null, e);
+    noteTimes(outcome, frame);
     if (profile != null) {
       List<StructureDefinition> list = new ArrayList<StructureDefinition>();
       list.add(profile);
-      validator.validate(null, errorsInt, null, e, list);
+      ValidationFrame profileFrame = new ValidationFrame(session, outcome.messages);
+      validator.validate(profileFrame, null, e, list);
+      noteTimes(outcome, profileFrame);
     }
     return e;
+  }
+
+  private void noteTimes(ExampleOutcome outcome, ValidationFrame frame) {
+    outcome.valOverall += frame.getTimeTracker().getOverall();
+    outcome.valTx += frame.getTimeTracker().getTxTime();
+  }
+
+  /**
+   * Parses the search parameter expressions that the examples are tested against, so that the threads
+   * validating examples only read them. An expression that doesn't parse is left for the example that
+   * first uses it to report
+   */
+  public void prepareSearchParameters() {
+    for (ResourceDefn r : definitions.getResources().values()) {
+      for (SearchParameterDefn sp : r.getSearchParams().values()) {
+        if (!Utilities.noString(sp.getExpression()) && sp.getExpressionNode() == null) {
+          try {
+            sp.setExpressionNode(fpe.parse(sp.getExpression()));
+          } catch (Exception e) {
+            // reported when an example is tested against it
+          }
+        }
+      }
+    }
   }
 
   public void summarise() throws EValidationFailed {
@@ -465,7 +570,7 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
 
 
   @Override
-  public Element fetch(IResourceValidator validator,Object appContext, String url) throws IOException, FHIRException {
+  public Element fetch(IResourceValidator validator, Object appContext, String url) throws IOException, FHIRException {
     if (url.contains("/_history/")) {
       url = url.substring(0, url.indexOf("/_history"));
     }
@@ -514,7 +619,7 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
 
  
   @Override
-  public boolean resolveURL(IResourceValidator validator,Object appContext, String path, String url, VersionResolutionRules rules, String type, boolean canonical, List<CanonicalType> targets) throws IOException, FHIRException {
+  public boolean resolveURL(IResourceValidator validator, Object appContext, String path, String url, VersionResolutionRules rules, String type, boolean canonical, List<CanonicalType> targets) throws IOException, FHIRException {
     if (path.endsWith(".fullUrl"))
       return true;
     if (context.hasResource(org.hl7.fhir.model.core.Resource.class, url)) {
@@ -527,7 +632,7 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
       if (parts.length >= 5 &&  definitions.hasResource(parts[4])) {
         if ("DataElement".equals(parts[4]))
           return true;
-//        Element res = fetch(validator, appContext, url.substring(20));
+//        Element res = fetch(appContext, url.substring(20));
         return true; // disable this test. Try again for R4. res != null || Utilities.existsInList(parts[4], "NamingSystem", "CapabilityStatement", "CompartmentDefinition", "ConceptMap");
       } else if (context.fetchCodeSystem(url) != null)
         return true;
@@ -590,8 +695,7 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
 
 
   @Override
-  public ContainedReferenceValidationPolicy policyForContained(IResourceValidator validator,
-                                                               Object appContext,
+  public ContainedReferenceValidationPolicy policyForContained(IResourceValidator validator, Object appContext,
                                                                StructureDefinition structure,
                                                                ElementDefinition element,
                                                                String containerType,
@@ -604,8 +708,7 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
 
 
   @Override
-  public EnumSet<CodedContentValidationAction> policyForCodedContent(IResourceValidator validator,
-      Object appContext,
+  public EnumSet<CodedContentValidationAction> policyForCodedContent(IResourceValidator validator, Object appContext,
       String stackPath,
       ElementDefinition definition,
       StructureDefinition structure,
@@ -617,7 +720,7 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
   }
 
   @Override
-  public SpecialValidationAction policyForSpecialValidation(IResourceValidator iResourceValidator, Object o, SpecialValidationRule specialValidationRule, String s, Element element, Element element1) {
+  public SpecialValidationAction policyForSpecialValidation(IResourceValidator validator, Object o, SpecialValidationRule specialValidationRule, String s, Element element, Element element1) {
     throw new NotImplementedException();
   }
 
@@ -633,11 +736,6 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
       StructureDefinition structure, ElementDefinition element, String path) {
     return EnumSet.allOf(ElementValidationAction.class);
   }
-  public List<ValidationMessage> getErrors() {
-    return errorsInt;
-  }
-
-
   public boolean testInvariants(String srcDir, ResourceDefn rd, ZipGenerator zip, Set<String> invsTested) throws IOException {
     boolean result = true;
     File testsDir = new File(Utilities.path(srcDir, rd.getName().toLowerCase(), "invariant-tests"));
@@ -674,8 +772,8 @@ public class ExampleInspector implements IValidatorResourceFetcher, IValidationP
 
     if (con != null) {
       List<ValidationMessage> errs = new ArrayList<>();
-      validator.setAllowXsiLocation(true);
-      validator.validate(null, errs, new FileInputStream(f), fmt);
+      validatorSettings.setAllowXsiLocation(true);
+      validator.validate(new ValidationFrame(validatorSession, errs), new FileInputStream(f), fmt);
 
       boolean fail = false;
       for (ValidationMessage vm : errs) {

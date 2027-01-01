@@ -5,16 +5,16 @@
 
     <groupId>org.hl7.fhir</groupId>
     <artifactId>kindling</artifactId>
-    <version>1.25.9-SNAPSHOT</version>
+    <version>1.26.0-SNAPSHOT</version>
 
     <properties>
-        <fhirCoreVersion>7.0.10</fhirCoreVersion>
+        <fhirCoreVersion>7.0.12-SNAPSHOT</fhirCoreVersion>
         <apachePoiVersion>5.4.1</apachePoiVersion>
         <apacheHttpcomponentsVersion>4.5.14</apacheHttpcomponentsVersion>
         <apacheJenaVersion>5.6.0</apacheJenaVersion>
         <log4jVersion>2.26.1</log4jVersion>
         <lombok_version>1.18.38</lombok_version>
-        <slf4jVersion>1.7.36</slf4jVersion>
+        <slf4jVersion>2.0.16</slf4jVersion>
         <logbackVersion>1.5.38</logbackVersion>
         <maven.compiler.release>17</maven.compiler.release>
         <maven.compiler.source>17</maven.compiler.source>
@@ -333,11 +333,6 @@
         <dependency>
             <groupId>org.apache.xmlbeans</groupId>
             <artifactId>xmlbeans</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.eclipse.jgit</groupId>
-            <artifactId>org.eclipse.jgit</artifactId>
-            <version>7.8.1.202611041320-r</version>
         </dependency>
         <dependency>
             <groupId>org.fhir</groupId>
